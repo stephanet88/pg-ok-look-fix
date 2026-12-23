@@ -1,0 +1,19 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["postgres:12", "postgres:13", "postgres:14", "postgres:15", "postgres:16", "postgres:17", "postgres:18", "postgres:19", "postgis/postgis:17-3.5"]
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./smoke.sh "postgresql://postgres:postgres@localhost:5432/postgres"

@@ -1,0 +1,132 @@
+===============================================================================
+ PostgreSQL first look - read-only, safe to run during normal operation
+ database: shop    role: shop_app    server: PostgreSQL 16.16    mode: primary
+ run at: 2026-12-23 08:23 CET    release list used: postgresql.org/support/versioning, checked 2026-12-23
+ visibility: full (superuser, pg_monitor or pg_read_all_stats); planner statistics and sequence values are visible only for objects this role has privileges on
+===============================================================================
+
+SUMMARY (OK = fine, LOOK = worth checking, FIX = should be fixed)
+
+[OK  ] Version            PostgreSQL 16.16 is supported until 2028-11-09 and is the newest update for this version (list checked 2026-12-23).
+[OK  ] Transaction IDs    Transaction and multixact IDs are being frozen well before the wraparound limit (oldest database: postgres, transaction ID age 27 of 200000000).
+[OK  ] Autovacuum         No table has a large backlog of dead rows waiting for autovacuum.
+[OK  ] Transactions       No other session has been open longer than 30 minutes (active) or idle inside a transaction longer than 5 minutes.
+[OK  ] Prepared txns      There are no prepared transactions waiting to be committed or rolled back.
+[OK  ] Replication slots  No replication slots are defined on this server.
+[LOOK] WAL archiving      WAL archiving is off on this server, so it keeps no continuous WAL archive for point-in-time recovery. A backup may still exist elsewhere (provider snapshot, pg_basebackup or another tool); only a test restore proves it.
+[LOOK] Data checksums     Data checksums are off, so a damaged page on disk may go unnoticed; enabling them is worth it on a new cluster (PostgreSQL 18+ does so by default) or during a planned offline pg_checksums run.
+[FIX ] Invalid indexes    Index idx_orders_status on table public.orders is marked invalid or not ready; it still gets updated on writes, so drop it (DROP INDEX CONCURRENTLY) or rebuild it (REINDEX INDEX CONCURRENTLY).
+[OK  ] Duplicate idxs     No two indexes on the same table have the same definition.
+[OK  ] Unused indexes     No index of 50 MB or more has gone unused since statistics began (2026-12-23).
+[LOOK] FK indexes         Foreign key order_items_order_id_fkey on table public.order_items (18 MB) has no index on its referencing column(s) (order_id); deleting or changing a key in the parent table can scan the whole child table.
+[OK  ] Primary keys       Every user table has a primary key.
+[OK  ] ID limits          The fullest sequence or integer key is sequence public.products_id_seq at 0.0% of its range, below the 70% threshold.
+[OK  ] Collations         No collation version mismatch was found among the collations that record a version on this PostgreSQL release.
+[OK  ] Extensions         All installed extensions match the versions available on this server.
+[OK  ] Settings           Core safety settings are on (fsync, full_page_writes, autovacuum, track_counts) and shared_buffers is not the 128 MB default on a large database.
+[OK  ] Cache / I/O        100.0% of block requests were served from shared buffers (5088981 requests); this is an observation, not a grade, and low values after a restart or with big scans are normal.
+[OK  ] Connections        Connections in use: 1 of 97 usable slots (1.0%; max_connections 100 minus 3 reserved for superusers).
+[OK  ] Temp files         Queries in this database have written 3.3 MB to temporary files in 1 file(s) since 2026-12-23, below the 100 MB level worth a look.
+[OK  ] Deadlocks          No deadlocks recorded in this database since 2026-12-23.
+
+===============================================================================
+DETAILS
+===============================================================================
+
+--- 01 Version and support ---
+  running: PostgreSQL 16.16 (server_version_num 160016); end of support for this branch: 2028-11-09
+  newest minor in this branch: 16.16; list date: 2026-12-23; today: 2026-12-23
+  source: https://www.postgresql.org/support/versioning/
+
+--- 02 Transaction ID and multixact age ---
+  postgres: xid age 27 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  shop: xid age 27 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  note: LOOK at 70% and FIX at 100% of the freeze trigger (or at 1.6 billion, the default vacuum_failsafe_age); the wraparound point is about 2.1 billion.
+
+--- 03 Tables autovacuum is behind on ---
+  none found
+  note: dead/live counts are statistics estimates. Autovacuum normally triggers at roughly 20% dead rows, so a table over 20% and over 10,000 dead rows after a day is behind or has autovacuum disabled.
+
+--- 04 Long open transactions and idle-in-transaction sessions ---
+  none found
+  thresholds: active over 30 min -> LOOK; idle in transaction over 5 min -> LOOK, over 60 min -> FIX.
+
+--- 05 Prepared transactions ---
+  none found
+  note: a prepared transaction survives a disconnect and holds its locks and snapshot until COMMIT PREPARED or ROLLBACK PREPARED.
+
+--- 06 Replication slots ---
+  no replication slots defined
+
+--- 07 WAL archiving ---
+  archive_mode: off   archive_command: not set   archive_library: not set
+  archived files: 0 (last success: never)   failed attempts: 0 (last failure: never)
+  note: this only sees the built-in WAL archiver. A managed service or backup tool may take snapshots or base backups without it; only a test restore proves a backup works.
+
+--- 08 Data checksums ---
+  data_checksums: off   checksum failures in this database since reset: not tracked while checksums are off
+  note: checksums cannot be switched on while the server is running; pg_checksums runs with the server stopped, and PostgreSQL 18+ enables checksums for new clusters.
+
+--- 09 Invalid indexes ---
+  public.orders  index idx_orders_status  valid=f ready=f
+
+--- 10 Duplicate indexes ---
+  none found
+  note: compared on access method, key columns, operator classes, collations, sort options, expressions, predicate, uniqueness/exclusion and NULLS NOT DISTINCT; two indexes that differ in any of these are not treated as duplicates.
+
+--- 11 Large indexes never used since statistics reset ---
+  none found
+  statistics window: since 2026-12-23 08:23 CET; threshold 50 MB; unique/primary/exclusion indexes are excluded because they enforce rules even when never scanned.
+  warning about replicas: these counters only count queries that ran on this server. Queries served by a physical replica or another node are not counted here; on a standby they do not include the primary workload.
+
+--- 12 Foreign keys without an index on the child columns ---
+  public.order_items  constraint order_items_order_id_fkey (order_id)  table size 18 MB -> no usable index on the referencing columns
+  note: tables under 10 MB are skipped because a sequential scan there is cheap; PostgreSQL does not create an index on the referencing side of a foreign key automatically.
+
+--- 13 Tables without a primary key ---
+  none found
+  note: row counts are estimates; partitions and extension-owned tables are left out.
+
+--- 14 Sequences and integer primary keys near their limit ---
+  none above 70% of their range
+  note: sequence last_value comes from pg_sequences (NULL without USAGE/SELECT privilege on the sequence). Integer key maxima are approximated from planner statistics (pg_stats); run ANALYZE for fresh numbers. Tables this role cannot read, or that were never analyzed, appear only in the skipped list below.
+  thresholds: 70% LOOK, 90% FIX (a non-cycling sequence errors past its maximum; integer columns cannot hold larger values).
+  no sequence values hidden by privileges
+  integer primary keys with no planner statistics yet (skipped): none
+
+--- 15 Collation versions ---
+  database shop: database-level collation version is not recorded on PostgreSQL 16.16 (only named collations with a recorded version are checked)
+  no named collation mismatch
+  note: a mismatch appears after an operating system or collation library upgrade; rebuild affected text indexes (REINDEX) first, then run ALTER DATABASE ... REFRESH COLLATION VERSION or ALTER COLLATION ... REFRESH VERSION.
+
+--- 16 Extensions and PostGIS ---
+  PostGIS: not installed in this database.
+  no other extension differs from the packaged version
+  note: this lists extensions in the current database only; update an extension with ALTER EXTENSION ... UPDATE after reading its release notes, and upgrade PostGIS first when upgrading PostgreSQL.
+
+--- 17 Settings ---
+  fsync=on  full_page_writes=on  autovacuum=on  track_counts=on  shared_buffers=128.0 MB  database size=46.8 MB
+  no unsafe settings found
+
+--- 18 Cache, WAL, checkpoints and I/O ---
+  shared-buffer hits: 5088972 of 5088981 block requests (100.0%) since 2026-12-23 08:23 CET; blks_read=9 blks_hit=5088972
+  note: cache hit ratio counts PostgreSQL shared buffers only, not the operating system cache; it is not a score and resets with the statistics.
+  WAL: records=1277308 full-page-images=1442 bytes=104996310 wal_write=7059 wal_sync=52 write_ms=0.0 sync_ms=0.0
+  checkpoints: 0 timed, 0 requested; buffers written: checkpoint 0, backend 0, clean 0; checkpoint write time 0.0 ms, sync time 0.0 ms; bgwriter maxwritten_clean 0, allocated 6855 buffers
+  pg_stat_io totals: reads=1582 writes=1017 hits=5178894 evictions=0 fsyncs=0 (cluster-wide, since 2026-12-23 08:23)
+
+--- 19 Connections ---
+  connections in use: 1   max_connections: 100   superuser_reserved_connections: 3   usable slots: 97 (1.0%)
+  counted from pg_stat_activity (client backends).
+
+--- 20 Temporary files ---
+  temp files: 1 file(s), 3.3 MB written since 2026-12-23 08:23 CET
+  note: all temporary files are counted regardless of log_temp_files, including sorts, hash joins and maintenance commands such as CREATE INDEX or VACUUM.
+
+--- 21 Deadlocks ---
+  deadlocks: 0 since 2026-12-23 08:23 CET
+  note: a deadlock is two transactions each waiting for a lock the other holds; PostgreSQL detects it and cancels one of them. Frequent deadlocks mean transactions lock rows in different orders.
+
+===============================================================================
+end of first look
+===============================================================================
