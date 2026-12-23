@@ -42,7 +42,7 @@ SCRIPT = HERE / "pg_ok_look_fix.sql"
 PSQL = shutil.which("psql") or "psql"
 BIN_ROOT = Path(os.environ.get("PG_BIN_ROOT", "/tmp/pg-binaries"))
 TMP_ROOT = Path(os.environ.get("PG_TEST_TMP", "/tmp/pg-ok-look-fix-tests"))
-PORT = 55440
+PORT = int(os.environ.get("PG_TEST_PORT", "55440"))
 MEM_MIN_KB = 3 * 1024 * 1024
 
 LABELS = [
@@ -492,11 +492,14 @@ def test_unused_index(server):
         out, sm = clean_run(server, db)  # default 50 MB threshold: 12 MB index is fine
         expect(sm, "Unused indexes", "OK")
         out, sm = clean_run(server, db, variables={"unused_index_mb": 1})
-        expect(sm, "Unused indexes", "LOOK", "idx_never_used", "no scans", "replica")
+        expect(sm, "Unused indexes", "LOOK", "idx_never_used", "no scans", "replica",
+               "wait at least a week")
         s = section(out, 11)
         check("idx_never_used" in s and "public.unused_t" in s and "scans 0" in s,
               "unused index details missing")
         check("warning about replicas" in s, "replica warning missing")
+        check("counters start at zero when an index is created" in s,
+              "new-index caveat missing from check 11 details")
         return f"unused {size // 1024} KB index detected (LOOK)"
     finally:
         drop_db(server, db)
@@ -756,6 +759,26 @@ def test_autovacuum_lag(server):
         drop_db(server, db)
 
 
+def test_never_vacuumed(server):
+    db = "fix_fresh_av"
+    new_db(server, db)
+    try:
+        setup_db(server, db, [
+            "CREATE TABLE fresh_av(id int PRIMARY KEY, pad text)",
+            "INSERT INTO fresh_av SELECT g, repeat('x', 20) FROM generate_series(1, 50000) g",
+            "DELETE FROM fresh_av WHERE id <= 20000",
+        ])
+        poll(server, db,
+             "SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname='fresh_av'",
+             lambda v: v and v >= 10000)
+        out, sm = clean_run(server, db)
+        # no creation time in the catalogs: say so, never a silent OK
+        expect(sm, "Autovacuum", "LOOK", "never cleaned this table", "run this again in an hour")
+        return "table never autovacuumed is a LOOK that asks to run it again"
+    finally:
+        drop_db(server, db)
+
+
 def test_extension_behind(server):
     db = "fix_ext"
     new_db(server, db)
@@ -792,7 +815,7 @@ def test_collation_mismatch(server, sv):
             oid, collname, old_coll = row
             saved["coll"] = (oid, old_coll)
             c.execute("UPDATE pg_collation SET collversion = '1.0' WHERE oid = %s", (oid,))
-            if sv >= 170000:
+            if sv >= 150000:
                 old_db_ver = c.execute(
                     "SELECT datcollversion FROM pg_database WHERE datname=%s", (db,)).fetchone()[0]
                 saved["dbver"] = old_db_ver
@@ -801,13 +824,13 @@ def test_collation_mismatch(server, sv):
         expect(sm, "Collations", "FIX", "rebuilt", "REINDEX")
         s = section(out, 15)
         check(f"mismatch: pg_catalog.{collname}" in s, "named collation mismatch detail missing")
-        if sv >= 170000:
+        if sv >= 150000:
             check("Database fix_coll" in sm[[x[0] for x in sm].index("Collations")][2],
                   "database-level collation mismatch not in summary")
             check(f"database {db}: recorded collation version 1.0" in s,
                   "database-level collation detail missing")
         return "collation mismatch detected (" + collname + (
-            " + database default)" if sv >= 170000 else ")")
+            " + database default)" if sv >= 150000 else ")")
     finally:
         try:
             with admin_conn(server, db) as c:
@@ -1141,9 +1164,322 @@ def test_tx_age_and_connections_dedicated(bin_root):
         srv.destroy()
 
 
+def test_standby_dedicated(bin_root):
+    """Standby: an index used on the primary must not be called unused there."""
+    version = "19.0.0"
+    if not (bin_root / f"x{version}" / "bin" / "initdb").exists():
+        record("19.0.0", "standby unused indexes", "SKIP", "binaries not found")
+        return
+    primary = ZonkyServer(version)
+    standby = ZonkyServer(version)
+    standby.work_root = TMP_ROOT / "z19_standby"
+    standby.port = PORT + 1
+    label = f"standby@{version}"
+    try:
+        shutil.rmtree(standby.work_root, ignore_errors=True)
+        primary.init(extra_conf="max_wal_senders=5\nwal_level=replica\nhot_standby=on\n")
+        primary.start()
+        new_db(primary, "app")
+        setup_db(primary, "app", [
+            "CREATE TABLE big(id bigint PRIMARY KEY, v int, payload text)",
+            "INSERT INTO big SELECT g, (g*7919)%100000, md5(g::text) "
+            "FROM generate_series(1, 100000) g",
+            "CREATE INDEX idx_big_v ON big(v)",
+            "CREATE UNLOGGED SEQUENCE ul_seq AS integer",
+            "SELECT setval('ul_seq', 2000000000)",
+        ])
+        setup_db(primary, "app", ["SET enable_seqscan = off",
+                                  "SELECT count(*) FROM big WHERE v = 5"])
+        # stop cleanly so the statistics counters are flushed, then copy for base backup
+        subprocess.run([str(primary.bin / "bin" / "pg_ctl"), "-D", str(primary.work_root),
+                        "-m", "fast", "stop"],
+                       env=primary._env, check=True, capture_output=True, text=True)
+        shutil.copytree(primary.work_root, standby.work_root)
+        with open(standby.work_root / "postgresql.conf", "a") as f:
+            f.write(f"\nport = {standby.port}\n"
+                    f"unix_socket_directories = '{standby.work_root}'\n"
+                    f"primary_conninfo = 'host={primary.work_root} port={primary.port} "
+                    f"user=postgres application_name=standby'\n"
+                    "hot_standby = on\n")
+        (standby.work_root / "standby.signal").write_text("")
+        primary.start()
+        standby._env = standby._make_env()
+        subprocess.run([str(standby.bin / "bin" / "pg_ctl"), "-D", str(standby.work_root),
+                        "-l", str(standby.work_root / "server.log"), "-w", "-t", "30", "start"],
+                       env=standby._env, check=True, capture_output=True, text=True)
+        poll(standby, "app", "SELECT pg_is_in_recovery()", lambda v: v is True, timeout=20)
+        poll(standby, "app", "SELECT pg_last_wal_replay_lsn() IS NOT NULL",
+             lambda v: v is True, timeout=20)
+        # index read on the primary only; the standby cannot see these scans
+        setup_db(primary, "app", ["SET enable_seqscan = off",
+                                  "SELECT count(*) FROM big WHERE v = 7"])
+        time.sleep(1.5)
+        out_p, sm_p = clean_run(primary, "app", variables={"unused_index_mb": 1})
+        expect(sm_p, "Unused indexes", "OK")
+        out_s, sm_s = clean_run(standby, "app", variables={"unused_index_mb": 1})
+        check("mode: standby" in out_s, "standby mode line missing")
+        msg = expect(sm_s, "Unused indexes", "LOOK",
+                     "Not judged on a standby", "primary")
+        check("idx_big_v" not in msg, f"standby named a used index as unused: {msg}")
+        check("idx_big_v" not in section(out_s, 11),
+              "standby listed index in unused details")
+        msg_id = expect(sm_s, "ID limits", "OK", "unlogged sequence",
+                        "cannot be read on a standby")
+        check("public.ul_seq" in section(out_s, 14) and
+              "not readable on this standby" in section(out_s, 14),
+              "unlogged sequence on standby not listed as skipped")
+        record(label, "standby unused indexes", "PASS",
+               "primary OK; standby says not judged, no false alarm; unlogged sequence noted")
+    except Exception as e:
+        record(label, "standby unused indexes", "FAIL", f"{type(e).__name__}: {e}")
+    finally:
+        try:
+            standby.stop()
+        except Exception:
+            pass
+        try:
+            primary.destroy()
+        except Exception:
+            pass
+        shutil.rmtree(standby.work_root, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------
+def test_fk_partition(server):
+    db = "fix_fk_part"
+    new_db(server, db)
+    try:
+        setup_db(server, db, [
+            "CREATE TABLE pf_parent(id int PRIMARY KEY)",
+            "INSERT INTO pf_parent SELECT generate_series(1, 100)",
+            "CREATE TABLE pf_child(id int PRIMARY KEY, p_id int, pad text, "
+            "CONSTRAINT pf_child_p_fkey FOREIGN KEY (p_id) REFERENCES pf_parent(id)) "
+            "PARTITION BY RANGE(id)",
+            "CREATE TABLE pf_child_1 PARTITION OF pf_child FOR VALUES FROM (0) TO (1000000)",
+            "INSERT INTO pf_child_1 SELECT g, 1 + g % 100, repeat('x', 200) "
+            "FROM generate_series(1, 20000) g",
+        ])
+        out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
+        expect(sm, "FK indexes", "LOOK", "pf_child_1", "pf_child_p_fkey", "p_id")
+        s = section(out, 12)
+        check("public.pf_child_1" in s and "pf_child_p_fkey" in s,
+              "partitioned child FK missing index not reported")
+        check("public.pf_child " not in s and "public.pf_child  " not in s,
+              "partitioned parent table wrongly reported")
+        setup_db(server, db, ["CREATE INDEX pf_child_1_pid_idx ON pf_child_1(p_id)"])
+        out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
+        expect(sm, "FK indexes", "OK", "Every foreign key")
+        out, sm = clean_run(server, db, variables={"fk_index_min_mb": 0})
+        expect(sm, "FK indexes", "OK", "Every foreign key")
+        check("public.pf_child " not in section(out, 12),
+              "partitioned parent reported even when its partition has the index")
+        return "partitioned child FK missing index detected; parent skipped"
+    finally:
+        drop_db(server, db)
+
+
+def test_fk_to_partitioned_counted_once(server):
+    db = "fix_fk_ref"
+    new_db(server, db)
+    try:
+        setup_db(server, db, [
+            "CREATE TABLE rp(id int PRIMARY KEY) PARTITION BY RANGE(id)",
+            "CREATE TABLE rp_1 PARTITION OF rp FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE rp_2 PARTITION OF rp FOR VALUES FROM (100) TO (200)",
+            "CREATE TABLE rc(id int PRIMARY KEY, r_id int, "
+            "CONSTRAINT rc_r_fkey FOREIGN KEY (r_id) REFERENCES rp(id))",
+            "INSERT INTO rp SELECT generate_series(1, 150)",
+            "INSERT INTO rc SELECT g, 1 + g % 150 FROM generate_series(1, 1000) g",
+        ])
+        out, sm = clean_run(server, db, variables={"fk_index_min_mb": 0})
+        expect(sm, "FK indexes", "LOOK", "Foreign key rc_r_fkey on table public.rc")
+        check("more)" not in out.split("FK indexes")[1].split("\n")[0],
+              "one foreign key counted several times")
+        check("rc_r_fkey_1" not in out and "rc_r_id_fkey" not in out, "partition copy listed")
+        return "a key to a partitioned table is counted once"
+    finally:
+        drop_db(server, db)
+
+
+def test_temp_tables_ignored(server):
+    db = "fix_tempt"
+    new_db(server, db)
+    conn = None
+    try:
+        conn = psycopg.connect(server.conninfo(db), autocommit=True)
+        conn.execute("CREATE TEMP TABLE tmp_dead(id int)")
+        conn.execute("INSERT INTO tmp_dead SELECT generate_series(1, 50000)")
+        conn.execute("DELETE FROM tmp_dead WHERE id <= 20000")
+        conn.execute("CREATE TEMP TABLE tmp_big(id int)")
+        conn.execute("INSERT INTO tmp_big SELECT generate_series(1, 1000)")
+        conn.execute("CREATE INDEX tmp_big_idx ON tmp_big(id)")
+        poll(server, db,
+             "SELECT count(*) FROM pg_stat_user_tables WHERE schemaname LIKE 'pg_temp%'",
+             lambda v: v is not None and v >= 2)
+        time.sleep(0.5)
+        out, sm = clean_run(server, db, variables={"unused_index_mb": 0})
+        expect(sm, "Autovacuum", "OK")
+        expect(sm, "Unused indexes", "OK")
+        for label in ("Autovacuum", "Unused indexes"):
+            check("pg_temp" not in summary_map(sm)[label][1],
+                  f"other session temp table leaked into {label} summary")
+        check("pg_temp_0.tmp_dead" not in section(out, 3) and
+              "tmp_big_idx" not in section(out, 11),
+              "other session temp table listed in details")
+        return "other sessions' temp tables ignored by checks 03 and 11"
+    finally:
+        if conn is not None:
+            conn.close()
+        drop_db(server, db)
+
+
+def test_pk_stats_hidden(server):
+    db = "fix_pkhid"
+    new_db(server, db)
+    try:
+        with admin_conn(server) as c:
+            c.execute("DROP ROLE IF EXISTS rls_plain")
+            c.execute("CREATE ROLE rls_plain LOGIN")
+        setup_db(server, db, [
+            "CREATE TABLE rls_pk(id integer PRIMARY KEY, pad text)",
+            "INSERT INTO rls_pk SELECT g, 'x' FROM generate_series(1, 5000) g",
+            "INSERT INTO rls_pk VALUES (2147483640, 'rare')",
+            "ANALYZE rls_pk",
+            "ALTER TABLE rls_pk ENABLE ROW LEVEL SECURITY",
+            "GRANT SELECT ON rls_pk TO rls_plain",
+        ])
+        out, sm = clean_run(server, db, user="rls_plain")
+        expect(sm, "ID limits", "OK", "no planner statistics visible",
+               "integer primary key(s) skipped")
+        s = section(out, 14)
+        check("public.rls_pk.id" in s and "no planner statistics visible" in s,
+              "hidden planner statistics not explained as skipped")
+        check("run ANALYZE for fresh numbers" in s and "row-level security" in s,
+              "skipped explanation lacks RLS/ANALYZE hint")
+        return "RLS-hidden planner statistics reported honestly, not as never analyzed"
+    finally:
+        try:
+            with admin_conn(server) as c:
+                c.execute("DROP ROLE IF EXISTS rls_plain")
+        except Exception:
+            pass
+        drop_db(server, db)
+
+
+def test_sequences_range(server):
+    db = "fix_seq_range"
+    new_db(server, db)
+    try:
+        setup_db(server, db, [
+            # descending at its start: old formula reported 100000% FIX
+            "CREATE SEQUENCE d_pos INCREMENT -1 MINVALUE 1 MAXVALUE 1000 START 1000",
+            "SELECT nextval('d_pos')",
+            # ascending with a non-zero minimum at 60% of its actual range
+            "CREATE SEQUENCE a_pos INCREMENT 1 MINVALUE 1000 MAXVALUE 2000 START 1000",
+            "SELECT setval('a_pos', 1600)",
+            # cycling near the end: message must say it wraps, not "reaches the end"
+            "CREATE SEQUENCE c_wrap AS integer CYCLE",
+            "SELECT setval('c_wrap', 2000000000)",
+        ])
+        out, sm = clean_run(server, db)
+        msg = expect(sm, "ID limits", "LOOK", "c_wrap", "cycling", "wraps")
+        check("d_pos" not in msg and "a_pos" not in msg,
+              f"bounded descending/ascending sequences misjudged: {msg}")
+        check("before it reaches the end" not in msg,
+              "cycling sequence still told it will reach the end")
+        s = section(out, 14)
+        check("public.d_pos" not in s and "public.a_pos" not in s,
+              "in-range sequences listed in details")
+        check("public.c_wrap" in s and "[cycle]" in s, "cycling detail missing")
+        return "sequence percentage uses real bounds; cycling message fixed"
+    finally:
+        drop_db(server, db)
+
+
+def test_cic_in_progress(server):
+    db = "fix_cic_run"
+    new_db(server, db)
+    hold = None
+    t = None
+    try:
+        setup_db(server, db, [
+            "CREATE TABLE cic_run(id int PRIMARY KEY, v int)",
+            "INSERT INTO cic_run SELECT g, g % 100 FROM generate_series(1, 5000) g",
+        ])
+        hold = psycopg.connect(server.conninfo(db), autocommit=False)
+        hold.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        hold.execute("SELECT count(*) FROM cic_run").fetchone()
+        res = {}
+
+        def build():
+            try:
+                with psycopg.connect(server.conninfo(db), autocommit=True) as c:
+                    c.execute("CREATE INDEX CONCURRENTLY idx_building ON cic_run(v)")
+                res["ok"] = True
+            except Exception as e:
+                res["err"] = repr(e)
+
+        t = threading.Thread(target=build)
+        t.start()
+        poll(server, db,
+             "SELECT count(*) FROM pg_stat_progress_create_index p "
+             "JOIN pg_class c ON c.oid = p.index_relid WHERE c.relname = 'idx_building'",
+             lambda v: v and v >= 1, timeout=8)
+        out, sm = clean_run(server, db)
+        expect(sm, "Invalid indexes", "OK")
+        check("idx_building" not in section(out, 9),
+              "in-progress concurrent build reported as invalid")
+        hold.rollback()
+        hold.close()
+        hold = None
+        t.join(timeout=20)
+        check(not t.is_alive() and res.get("ok"), f"index build did not finish: {res}")
+        out, sm = clean_run(server, db)
+        expect(sm, "Invalid indexes", "OK")
+        return "in-progress CREATE INDEX CONCURRENTLY not called invalid"
+    finally:
+        if hold is not None:
+            try:
+                hold.rollback()
+                hold.close()
+            except Exception:
+                pass
+        if t is not None:
+            t.join(timeout=20)
+        drop_db(server, db)
+
+
+def test_error_isolation(server):
+    db = "fix_err_iso"
+    new_db(server, db)
+    c = None
+    try:
+        c = psycopg.connect(server.conninfo(db), autocommit=False)
+        c.execute("LOCK TABLE pg_catalog.pg_extension IN ACCESS EXCLUSIVE MODE")
+        rc, out, err = run_file(server, db, timeout=60)
+        check(rc == 0, f"psql rc {rc}")
+        labels = [l[7:25].strip() for l in out.splitlines()
+                  if l.startswith("[") and len(l) >= 26 and l[1:5].strip() in ("OK", "LOOK", "FIX")]
+        check("Extensions" not in labels, "locked check should fail")
+        check(labels == [x for x in LABELS if x != "Extensions"],
+              f"lock on one catalog should skip only one check, got {labels}")
+        check("DETAILS" in out and "end of report" in out,
+              "report cut off after a single lock timeout")
+        check("lock timeout" in err or "statement timeout" in err,
+              "expected timeout error not reported on stderr")
+        return "one lock timeout skips only its check, rest of report survives"
+    finally:
+        if c is not None:
+            try:
+                c.rollback()
+                c.close()
+            except Exception:
+                pass
+        drop_db(server, db)
+
+
 def run_fixture(server, label, name, fn, *args, skip_returns_none=False):
     try:
         note = fn(server, *args)
@@ -1170,6 +1506,8 @@ def run_server_suite(server, label, sv):
         run_fixture(server, label, "duplicate indexes", test_duplicate_indexes)
         run_fixture(server, label, "unused large index", test_unused_index)
         run_fixture(server, label, "FK missing child index", test_fk_index)
+        run_fixture(server, label, "FK missing index on partition", test_fk_partition)
+        run_fixture(server, label, "FK to a partitioned table", test_fk_to_partitioned_counted_once)
         run_fixture(server, label, "table without primary key", test_no_pk)
         run_fixture(server, label, "integer primary key near limit (FIX)", test_int_pk_limit)
         run_fixture(server, label, "integer primary key at 75% (LOOK)",
@@ -1178,10 +1516,15 @@ def run_server_suite(server, label, sv):
         # run_fixture passes positional extra args; signature is (server, look_only)
         run_fixture(server, label, "sequences near limit", test_sequences)
         run_fixture(server, label, "cycling sequence", test_sequences, True)
+        run_fixture(server, label, "sequence bounds and cycle", test_sequences_range)
         run_fixture(server, label, "inactive replication slot", test_replication_slot)
         run_fixture(server, label, "temp files", test_temp_files)
         run_fixture(server, label, "deadlocks", test_deadlocks)
         run_fixture(server, label, "autovacuum lag", test_autovacuum_lag)
+        run_fixture(server, label, "fresh table autovacuum", test_never_vacuumed)
+        run_fixture(server, label, "other session temp tables", test_temp_tables_ignored)
+        run_fixture(server, label, "hidden planner statistics", test_pk_stats_hidden)
+        run_fixture(server, label, "in-progress concurrent index", test_cic_in_progress)
         run_fixture(server, label, "extension behind", test_extension_behind,
                     skip_returns_none=True)
         run_fixture(server, label, "collation mismatch", test_collation_mismatch, sv)
@@ -1193,6 +1536,7 @@ def run_server_suite(server, label, sv):
             run_fixture(server, label, "prepared transactions", test_prepared)
         if label == "19.0.0":
             run_fixture(server, label, "PostGIS stub", test_postgis_stub)
+            run_fixture(server, label, "error isolation", test_error_isolation)
     finally:
         try:
             server.destroy()
@@ -1264,6 +1608,7 @@ def main():
         test_archiving_dedicated(BIN_ROOT)
     if in_scope("19.0.0"):
         test_tx_age_and_connections_dedicated(BIN_ROOT)
+        test_standby_dedicated(BIN_ROOT)
 
     print("\n==================== TEST SUMMARY ====================")
     fails = [r for r in RESULTS if r[2] == "FAIL"]

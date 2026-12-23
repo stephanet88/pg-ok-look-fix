@@ -41,6 +41,7 @@
 \pset format unaligned
 \pset tuples_only on
 \pset pager off
+\set ON_ERROR_ROLLBACK on
 
 -- Default thresholds; each has a reason and a documentation link next to the
 -- check that uses it below.
@@ -107,20 +108,19 @@ BEGIN TRANSACTION READ ONLY;
 SET LOCAL statement_timeout = '10s';
 SET LOCAL lock_timeout = '2s';
 
--- Capabilities and server version (no superuser needed).
-SELECT CASE WHEN r.rolsuper
+-- Capabilities and server version (no superuser needed, no catalog table read,
+-- so a lock on a catalog view cannot break the whole run).
+SELECT CASE WHEN current_setting('is_superuser') = 'on'
               OR pg_has_role(current_user, 'pg_monitor', 'MEMBER')
               OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')
             THEN 'true' ELSE 'false' END AS can_see_all,
-       CASE WHEN r.rolsuper THEN 'true' ELSE 'false' END AS is_super,
+       CASE WHEN current_setting('is_superuser') = 'on' THEN 'true' ELSE 'false' END AS is_super,
        current_setting('server_version_num')::int AS sv,
        CASE WHEN current_setting('server_version_num')::int >= 170000 THEN 'true' ELSE 'false' END AS sv_ge17,
        CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'true' ELSE 'false' END AS sv_ge16,
        CASE WHEN current_setting('server_version_num')::int >= 150000 THEN 'true' ELSE 'false' END AS sv_ge15,
        CASE WHEN current_setting('server_version_num')::int >= 140000 THEN 'true' ELSE 'false' END AS sv_ge14,
        CASE WHEN current_setting('server_version_num')::int >= 180000 THEN 'true' ELSE 'false' END AS sv_ge18
-FROM pg_roles r
-WHERE r.rolname = current_user
 \gset
 
 -- ============================================================================
@@ -254,11 +254,14 @@ FROM w;
 -- ----------------------------------------------------------------------------
 -- 03 TABLES AUTOVACUUM IS BEHIND ON
 -- Thresholds: at least 10,000 dead rows, more than 20% of the table dead, and
--- no autovacuum for a day. Autovacuum vacuums when dead rows exceed
+-- no autovacuum for a day, or never. Autovacuum vacuums when dead rows exceed
 -- autovacuum_vacuum_threshold (default 50) + autovacuum_vacuum_scale_factor
 -- (default 0.2) * rows, and checks every autovacuum_naptime (default 1 min),
 -- so a table still over 20% dead after a day is genuinely behind or has
--- autovacuum disabled. 10,000 keeps small tables out of the report.
+-- autovacuum disabled. "Never" can also be a table that was filled and emptied
+-- a minute ago: PostgreSQL does not record when a table was made, so the line
+-- says to run it again instead of staying silent. 10,000 keeps small tables
+-- out of the report.
 -- https://www.postgresql.org/docs/current/routine-vacuuming.html#AUTOVACUUM
 -- ----------------------------------------------------------------------------
 WITH t AS (
@@ -271,13 +274,17 @@ WITH t AS (
   WHERE s.n_dead_tup >= :'autovac_dead_min'::bigint
     AND s.n_dead_tup > 0.20 * (s.n_live_tup + s.n_dead_tup)
     AND (s.last_autovacuum IS NULL OR s.last_autovacuum < now() - interval '1 day')
+    AND n.nspname NOT LIKE 'pg_temp%'
 ), agg AS (SELECT count(*) AS n FROM t), top AS (SELECT * FROM t ORDER BY n_dead_tup DESC LIMIT 1)
 SELECT format('[%-4s] %-18s %s',
   CASE WHEN agg.n > 0 THEN 'LOOK' ELSE 'OK' END, 'Autovacuum',
   CASE WHEN agg.n = 0 THEN 'No table has a large backlog of dead rows waiting for autovacuum.'
-       ELSE format('Table %s.%s has about %s dead rows (%s%% of the table) and autovacuum has not cleaned them up%s; check whether autovacuum is enabled and keeping up.',
+       ELSE format('Table %s.%s has about %s dead rows (%s%% of the table) and autovacuum has %s%s; %scheck whether autovacuum is enabled and keeping up.',
                    top.nspname, top.relname, top.n_dead_tup, top.dead_pct,
-                   CASE WHEN agg.n > 1 THEN format(' (and %s more table(s))', agg.n - 1) ELSE '' END)
+                   CASE WHEN top.last_autovacuum IS NULL THEN 'never cleaned this table' ELSE 'not cleaned them up' END,
+                   CASE WHEN agg.n > 1 THEN format(' (and %s more table(s))', agg.n - 1) ELSE '' END,
+                   CASE WHEN top.last_autovacuum IS NULL
+                        THEN 'if you just deleted or changed many rows, run this again in an hour, otherwise ' ELSE '' END)
   END)
 FROM agg LEFT JOIN top ON true;
 
@@ -497,6 +504,8 @@ WITH bad AS (
     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND n.nspname NOT LIKE 'pg_toast%'
     AND n.nspname NOT LIKE 'pg_temp%'
+    AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index p
+                    WHERE p.index_relid = i.indexrelid AND p.datname = current_database())
 ), agg AS (SELECT count(*) AS n FROM bad), one AS (SELECT * FROM bad ORDER BY nspname, index_name LIMIT 1)
 SELECT format('[%-4s] %-18s %s',
   CASE WHEN agg.n > 0 THEN 'FIX' ELSE 'OK' END, 'Invalid indexes',
@@ -504,6 +513,10 @@ SELECT format('[%-4s] %-18s %s',
        ELSE format('Index %s on table %s.%s is marked invalid or not ready%s; it still gets updated on writes, so drop it (DROP INDEX CONCURRENTLY) or rebuild it (REINDEX INDEX CONCURRENTLY).',
                    one.index_name, one.nspname, one.table_name,
                    CASE WHEN agg.n > 1 THEN format(' (and %s more)', agg.n - 1) ELSE '' END)
+         || CASE WHEN NOT :'can_see_all'::boolean
+                       AND EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.datname = current_database())
+                 THEN format(' Note: role %s cannot see which index a concurrent build is working on; a CREATE/REINDEX INDEX CONCURRENTLY may be running now, so check before dropping anything (pg_monitor shows it).', current_user)
+                 ELSE '' END
   END)
 FROM agg LEFT JOIN one ON true;
 
@@ -567,8 +580,11 @@ FROM agg LEFT JOIN one ON true;
 -- https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-ALL-INDEXES-VIEW
 -- https://www.postgresql.org/docs/current/hot-standby.html
 -- ----------------------------------------------------------------------------
-WITH d AS (
-  SELECT coalesce(stats_reset, pg_postmaster_start_time()) AS since
+WITH st AS (
+  SELECT pg_is_in_recovery() AS rec
+), d AS (
+  SELECT coalesce(stats_reset, pg_postmaster_start_time()) AS since,
+         round((extract(epoch FROM now() - coalesce(stats_reset, pg_postmaster_start_time())) / 86400.0)::numeric, 1) AS age_days
   FROM pg_stat_database WHERE datname = current_database()
 ), u AS (
   SELECT s.schemaname, s.relname, s.indexrelname, s.indexrelid,
@@ -578,20 +594,25 @@ WITH d AS (
   WHERE s.idx_scan = 0
     AND i.indisvalid AND i.indisready
     AND NOT i.indisunique AND NOT i.indisprimary AND NOT i.indisexclusion
+    AND s.schemaname NOT LIKE 'pg_temp%'
     AND pg_relation_size(s.indexrelid) >= :'unused_index_mb'::bigint * 1048576
 ), agg AS (SELECT count(*) AS n FROM u), one AS (SELECT * FROM u ORDER BY bytes DESC LIMIT 1)
 SELECT format('[%-4s] %-18s %s',
-  CASE WHEN agg.n > 0 THEN 'LOOK' ELSE 'OK' END, 'Unused indexes',
-  CASE WHEN agg.n = 0 THEN
+  CASE WHEN (SELECT rec FROM st) THEN 'LOOK'
+       WHEN agg.n > 0 THEN 'LOOK' ELSE 'OK' END, 'Unused indexes',
+  CASE WHEN (SELECT rec FROM st) THEN
+         'Not judged on a standby (in recovery): queries served by the primary are not counted here, so scan counts say nothing about index usage. Run this check on the primary.'
+       WHEN agg.n = 0 THEN
          format('No index of %s MB or more has gone unused since statistics began (%s).',
                 :'unused_index_mb', to_char(d.since, 'YYYY-MM-DD'))
        ELSE
-         format('Index %s on table %s.%s (%s MB) has had no scans since statistics began %s%s; confirm it is still needed (queries served by a replica are not counted here).',
+         format('Index %s on table %s.%s (%s MB) has had no scans recorded since statistics began %s%s; confirm it is still needed (queries served by a replica are not counted here).%s',
                 one.indexrelname, one.schemaname, one.relname, round(one.bytes / 1048576.0),
                 to_char(d.since, 'YYYY-MM-DD'),
-                CASE WHEN agg.n > 1 THEN format(' (and %s more index(es))', agg.n - 1) ELSE '' END)
+                CASE WHEN agg.n > 1 THEN format(' (and %s more index(es))', agg.n - 1) ELSE '' END,
+                CASE WHEN d.age_days < 7 THEN format(' Statistics are only %s day(s) old (since %s); wait at least a week before judging.', d.age_days, to_char(d.since, 'YYYY-MM-DD HH24:MI')) ELSE '' END)
   END)
-FROM d CROSS JOIN agg LEFT JOIN one ON true;
+FROM st CROSS JOIN d CROSS JOIN agg LEFT JOIN one ON true;
 
 -- ----------------------------------------------------------------------------
 -- 12 FOREIGN KEYS WITHOUT AN INDEX ON THE REFERENCING (CHILD) COLUMNS
@@ -602,7 +623,9 @@ FROM d CROSS JOIN agg LEFT JOIN one ON true;
 -- referencing columns; without one, deletes or key updates on the parent
 -- scan the whole child table. An index counts when it is valid, non-partial
 -- and leads with exactly the referencing columns (btree, any order) or is a
--- single-column hash index.
+-- single-column hash index. Leaf partitions and ordinary tables are checked;
+-- a partitioned parent itself has no rows (its inherited constraints appear on
+-- each partition).
 -- https://www.postgresql.org/docs/current/ddl-constraints.html#DDL-CONSTRAINTS-FK
 -- ----------------------------------------------------------------------------
 WITH fk AS (
@@ -615,7 +638,10 @@ WITH fk AS (
   JOIN pg_class c ON c.oid = con.conrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE con.contype = 'f'
-    AND NOT c.relispartition
+    AND c.relkind <> 'p'
+    -- a key that points to a partitioned table is stored once more per partition
+    AND NOT EXISTS (SELECT 1 FROM pg_constraint up
+                    WHERE up.oid = con.conparentid AND up.conrelid = con.conrelid)
     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND n.nspname NOT LIKE 'pg_toast%'
     AND n.nspname NOT LIKE 'pg_temp%'
@@ -693,8 +719,12 @@ FROM agg LEFT JOIN one ON true;
 WITH seq AS (
   SELECT schemaname, sequencename, last_value, max_value, min_value, increment_by, cycle,
          CASE WHEN last_value IS NULL THEN NULL
-              WHEN increment_by > 0 THEN last_value::numeric / NULLIF(max_value::numeric, 0)
-              WHEN increment_by < 0 THEN last_value::numeric / NULLIF(min_value::numeric, 0)
+              WHEN increment_by > 0
+                THEN (last_value::numeric - min_value::numeric)
+                     / NULLIF(max_value::numeric - min_value::numeric, 0)
+              WHEN increment_by < 0
+                THEN (max_value::numeric - last_value::numeric)
+                     / NULLIF(max_value::numeric - min_value::numeric, 0)
          END AS pct
   FROM pg_sequences
   WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
@@ -746,6 +776,14 @@ WITH seq AS (
     AND n2.nspname NOT LIKE 'pg_temp%'
     AND NOT has_sequence_privilege(sq.seqrelid, 'USAGE')
     AND NOT has_sequence_privilege(sq.seqrelid, 'SELECT')
+), ul AS (
+  SELECT count(*) AS n
+  FROM pg_sequence sq
+  JOIN pg_class c ON c.oid = sq.seqrelid
+  JOIN pg_namespace n2 ON n2.oid = c.relnamespace
+  WHERE pg_is_in_recovery() AND c.relpersistence = 'u'
+    AND n2.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n2.nspname NOT LIKE 'pg_temp%'
 ), rated AS (
   SELECT c.*,
          CASE WHEN pct >= 1.0 THEN CASE WHEN cycles THEN 'LOOK' ELSE 'FIX' END
@@ -765,6 +803,9 @@ SELECT format('[%-4s] %-18s %s',
        WHEN (SELECT st FROM w) = 'OK' THEN
          format('The fullest sequence or integer key is %s %s at %s%% of its range, below the 70%% threshold.',
                 (SELECT kind FROM w), (SELECT name FROM w), round((SELECT pct FROM w) * 100, 1))
+       WHEN (SELECT st FROM w) = 'LOOK' AND (SELECT cycles FROM w) THEN
+         format('%s %s is a cycling sequence at %s%% of its range; it wraps around and keeps working, so no change is needed unless repeated values are a problem.',
+                (SELECT kind FROM w), (SELECT name FROM w), round((SELECT pct FROM w) * 100, 1))
        WHEN (SELECT st FROM w) = 'LOOK' THEN
          format('%s %s is at %s%% of its range; plan a change to bigint before it reaches the end.',
                 (SELECT kind FROM w), (SELECT name FROM w), round((SELECT pct FROM w) * 100, 1))
@@ -775,8 +816,16 @@ SELECT format('[%-4s] %-18s %s',
   || CASE WHEN h.n > 0
           THEN format(' (%s sequence value(s) could not be read by role %s: no USAGE/SELECT privilege; see details.)',
                       h.n, current_user)
+          ELSE '' END
+  || CASE WHEN (SELECT count(*) FROM pkmax WHERE approx_max IS NULL) > 0
+          THEN format(' (%s integer primary key(s) skipped: no planner statistics visible to role %s; see details.)',
+                      (SELECT count(*) FROM pkmax WHERE approx_max IS NULL), current_user)
+          ELSE '' END
+  || CASE WHEN (SELECT n FROM ul) > 0
+          THEN format(' (%s unlogged sequence(s) cannot be read on a standby; check their values on the primary.)',
+                      (SELECT n FROM ul))
           ELSE '' END)
-FROM hidden h;
+FROM hidden h CROSS JOIN ul;
 
 -- ----------------------------------------------------------------------------
 -- 15 COLLATION VERSION MISMATCH
@@ -785,12 +834,12 @@ FROM hidden h;
 -- Indexes on text columns built under the old rules may be corrupt; rebuild
 -- them (REINDEX) before refreshing the version. Database-level collation
 -- version (pg_database.datcollversion and pg_database_collation_actual_version)
--- exists from PostgreSQL 17; before that only versioned collations in
+-- exists from PostgreSQL 15; before that only versioned collations in
 -- pg_collation can be checked.
 -- https://www.postgresql.org/docs/current/sql-altercollation.html
 -- https://www.postgresql.org/docs/current/sql-alterdatabase.html
 -- ----------------------------------------------------------------------------
-\if :sv_ge17
+\if :sv_ge15
 WITH d AS (
   SELECT datname, datcollversion AS recorded,
          pg_database_collation_actual_version(oid) AS actual
@@ -853,7 +902,7 @@ FROM nc;
 -- version shipped in pg_available_extensions is LOOK; PostGIS has its own
 -- upgrade path (SELECT postgis_extensions_upgrade()) and gets its own line.
 -- https://www.postgresql.org/docs/current/sql-alterextension.html
--- https://postgis.net/docs/postgis_installation.html#upgrading
+-- https://postgis.net/docs/postgis_administration.html#upgrading
 -- ----------------------------------------------------------------------------
 WITH e AS (
   SELECT x.extname, x.extversion, a.default_version,
@@ -1134,6 +1183,7 @@ WITH t AS (
   WHERE s.n_dead_tup >= :'autovac_dead_min'::bigint
     AND s.n_dead_tup > 0.20 * (s.n_live_tup + s.n_dead_tup)
     AND (s.last_autovacuum IS NULL OR s.last_autovacuum < now() - interval '1 day')
+    AND n.nspname NOT LIKE 'pg_temp%'
 )
 SELECT coalesce(string_agg(format('  %s.%s: ~%s live rows, %s dead rows (%s%%), last autovacuum: %s, autovacuum runs: %s%s',
                                   nspname, relname, n_live_tup, n_dead_tup, dead_pct,
@@ -1259,6 +1309,8 @@ WITH bad AS (
     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND n.nspname NOT LIKE 'pg_toast%'
     AND n.nspname NOT LIKE 'pg_temp%'
+    AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index p
+                    WHERE p.index_relid = i.indexrelid AND p.datname = current_database())
 )
 SELECT coalesce(string_agg(format('  %s.%s  index %s  valid=%s ready=%s', nspname, table_name, index_name, indisvalid, indisready),
                            E'\n' ORDER BY sortkey), '  none found')
@@ -1312,15 +1364,18 @@ WITH d AS (
   WHERE s.idx_scan = 0
     AND i.indisvalid AND i.indisready
     AND NOT i.indisunique AND NOT i.indisprimary AND NOT i.indisexclusion
+    AND s.schemaname NOT LIKE 'pg_temp%'
     AND pg_relation_size(s.indexrelid) >= :'unused_index_mb'::bigint * 1048576
 )
-SELECT coalesce(string_agg(format('  %s.%s  index %s  size %s MB  scans 0  stats since %s (%s days ago%s)',
+SELECT CASE WHEN pg_is_in_recovery()
+            THEN '  not judged on a standby (in recovery): queries served by the primary are not counted here'
+            ELSE coalesce(string_agg(format('  %s.%s  index %s  size %s MB  scans 0  stats since %s (%s days ago%s)',
                                   schemaname, relname, indexrelname, round(bytes / 1048576.0),
                                   to_char(d.since, 'YYYY-MM-DD HH24:MI'),
                                   round((extract(epoch FROM now() - d.since) / 86400.0)::numeric, 1),
                                   CASE WHEN now() - d.since < interval '7 days'
                                        THEN '; young statistics, wait at least a week' ELSE '' END),
-                           E'\n' ORDER BY bytes DESC), '  none found')
+                           E'\n' ORDER BY bytes DESC), '  none found') END
 FROM d, (SELECT * FROM u ORDER BY bytes DESC LIMIT 20) x;
 WITH d AS (
   SELECT coalesce(stats_reset, pg_postmaster_start_time()) AS since
@@ -1330,6 +1385,8 @@ SELECT format('  statistics window: since %s; threshold %s MB; unique/primary/ex
               to_char(d.since, 'YYYY-MM-DD HH24:MI TZ'), :'unused_index_mb')
        || E'\n' ||
        '  warning about replicas: these counters only count queries that ran on this server. Queries served by a physical replica or another node are not counted here; on a standby they do not include the primary workload.'
+       || E'\n' ||
+       '  counters start at zero when an index is created, so an index created after that date has only been measured since its creation.'
 FROM d;
 
 -- 12 -------------------------------------------------------------------------
@@ -1346,7 +1403,10 @@ WITH fk AS (
   JOIN pg_class c ON c.oid = con.conrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE con.contype = 'f'
-    AND NOT c.relispartition
+    AND c.relkind <> 'p'
+    -- a key that points to a partitioned table is stored once more per partition
+    AND NOT EXISTS (SELECT 1 FROM pg_constraint up
+                    WHERE up.oid = con.conparentid AND up.conrelid = con.conrelid)
     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND n.nspname NOT LIKE 'pg_toast%'
     AND n.nspname NOT LIKE 'pg_temp%'
@@ -1407,8 +1467,12 @@ WITH seq AS (
   SELECT schemaname, sequencename, data_type::text AS data_type, last_value, max_value, min_value,
          increment_by, cycle,
          CASE WHEN last_value IS NULL THEN NULL
-              WHEN increment_by > 0 THEN last_value::numeric / NULLIF(max_value::numeric, 0)
-              WHEN increment_by < 0 THEN last_value::numeric / NULLIF(min_value::numeric, 0)
+              WHEN increment_by > 0
+                THEN (last_value::numeric - min_value::numeric)
+                     / NULLIF(max_value::numeric - min_value::numeric, 0)
+              WHEN increment_by < 0
+                THEN (max_value::numeric - last_value::numeric)
+                     / NULLIF(max_value::numeric - min_value::numeric, 0)
          END AS pct,
          '1:' || schemaname || '.' || sequencename AS sortkey
   FROM pg_sequences
@@ -1448,8 +1512,10 @@ WITH seq AS (
 ), cand AS (
   SELECT 'sequence' AS kind, schemaname || '.' || sequencename AS name, data_type,
          pct, sortkey,
-         format('  sequence %s.%s (%s): last value %s of max %s = %s%%%s',
-                schemaname, sequencename, data_type, last_value, max_value,
+         format('  sequence %s.%s (%s): last value %s of limit %s (min %s, max %s) = %s%%%s',
+                schemaname, sequencename, data_type, last_value,
+                CASE WHEN increment_by > 0 THEN max_value ELSE min_value END,
+                min_value, max_value,
                 round(pct * 100, 1), CASE WHEN cycle THEN ' [cycle]' ELSE '' END) AS line
   FROM seq WHERE pct IS NOT NULL AND pct >= 0.70
   UNION ALL
@@ -1463,7 +1529,7 @@ WITH seq AS (
 )
 SELECT coalesce(string_agg(line, E'\n' ORDER BY sortkey), '  none above 70% of their range')
 FROM (SELECT * FROM cand ORDER BY pct DESC, sortkey LIMIT 20) x;
-SELECT '  note: sequence last_value comes from pg_sequences (NULL without USAGE/SELECT privilege on the sequence). Integer key maxima are approximated from planner statistics (pg_stats); run ANALYZE for fresh numbers. Tables this role cannot read, or that were never analyzed, appear only in the skipped list below.'
+SELECT '  note: sequence last_value comes from pg_sequences (NULL without USAGE/SELECT privilege, or for an unlogged sequence on a standby). Sequence percentages are progress from the start bound to the limit bound (max for ascending, min for descending). Integer key maxima are approximated from planner statistics (pg_stats); run ANALYZE for fresh numbers. Tables this role cannot read, whose planner statistics are hidden by privileges or row-level security, or that were never analyzed appear only in the skipped list below; for a partitioned table, run ANALYZE on the parent.'
        || E'\n' ||
        '  thresholds: 70% LOOK, 90% FIX (a non-cycling sequence errors past its maximum; integer columns cannot hold larger values).'::text;
 WITH h AS (
@@ -1483,6 +1549,19 @@ SELECT CASE WHEN agg.n = 0 THEN '  no sequence values hidden by privileges'
                                   FROM (SELECT name FROM h ORDER BY name LIMIT 10) z), ''),
                         CASE WHEN agg.n > 10 THEN ', ...' ELSE '' END) END
 FROM agg;
+WITH u AS (
+  SELECT n2.nspname || '.' || c.relname AS name
+  FROM pg_sequence sq
+  JOIN pg_class c ON c.oid = sq.seqrelid
+  JOIN pg_namespace n2 ON n2.oid = c.relnamespace
+  WHERE pg_is_in_recovery() AND c.relpersistence = 'u'
+    AND n2.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n2.nspname NOT LIKE 'pg_temp%'
+)
+SELECT CASE WHEN count(*) = 0 THEN '  no unlogged sequences hidden on a standby'
+            ELSE '  unlogged sequences not readable on this standby (skipped): '
+                 || string_agg(name, ', ' ORDER BY name) END
+FROM u;
 WITH pk AS (
   SELECT n.nspname, c.relname, a.attname
   FROM pg_index i
@@ -1495,7 +1574,7 @@ WITH pk AS (
     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND n.nspname NOT LIKE 'pg_temp%'
 )
-SELECT '  integer primary keys with no planner statistics yet (skipped): ' ||
+SELECT '  integer primary keys with no planner statistics visible to this role (skipped; not analyzed, no SELECT privilege, or row-level security hides them; for a partitioned table ANALYZE the parent): ' ||
        coalesce(string_agg(nspname || '.' || relname || '.' || attname, ', ' ORDER BY nspname, relname), 'none')
 FROM (SELECT pk.* FROM pk
       WHERE NOT EXISTS (SELECT 1 FROM pg_stats s
@@ -1505,7 +1584,7 @@ FROM (SELECT pk.* FROM pk
 -- 15 -------------------------------------------------------------------------
 \echo
 \echo --- 15 Collation versions ---
-\if :sv_ge17
+\if :sv_ge15
 SELECT CASE WHEN datcollversion IS NULL
             THEN format('  database %s: collation version not recorded (locale %s); named collations with a recorded version are still checked', datname, datcollate)
             ELSE format('  database %s: recorded collation version %s, system reports %s',

@@ -38,7 +38,7 @@ PostgreSQL 12 to 19 in Docker on every push, plus PostGIS 3.5. `smoke.sh` checks
 - If your backup works. Only a restore proves that.
 - Anything about a replica from the primary. An index that looks unused here may be busy there.
 - Which update is the newest after 23 December 2026, until I refresh the list in the file.
-- It has not been run on a standby server yet.
+- Which indexes are unused, if you run it on a standby. It says so and skips that one. I tried it on a standby of PostgreSQL 19, not on the older ones.
 
 If a line is wrong on your database, open an issue with that line. That helps a lot.
 
