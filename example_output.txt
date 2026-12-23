@@ -1,5 +1,5 @@
 ===============================================================================
- PostgreSQL first look - read-only, safe to run during normal operation
+ PostgreSQL check: OK, LOOK, FIX - read-only, safe to run during normal operation
  database: shop    role: shop_app    server: PostgreSQL 16.16    mode: primary
  run at: 2026-12-23 08:23 CET    release list used: postgresql.org/support/versioning, checked 2026-12-23
  visibility: full (superuser, pg_monitor or pg_read_all_stats); planner statistics and sequence values are visible only for objects this role has privileges on
@@ -128,5 +128,5 @@ DETAILS
   note: a deadlock is two transactions each waiting for a lock the other holds; PostgreSQL detects it and cancels one of them. Frequent deadlocks mean transactions lock rows in different orders.
 
 ===============================================================================
-end of first look
+end of report
 ===============================================================================

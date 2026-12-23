@@ -1,7 +1,7 @@
 -- ============================================================================
--- pg_first_look.sql - a read-only health check for a PostgreSQL database
+-- pg_ok_look_fix.sql - a read-only health check for a PostgreSQL database
 --
--- Run:   psql -X -f pg_first_look.sql "<connection>" > first_look.txt
+-- Run:   psql -X -f pg_ok_look_fix.sql "<connection>" > result.txt
 --        (e.g. "<connection>" = "postgresql://user@host:5432/dbname")
 --
 -- What it does: SELECT only, inside BEGIN TRANSACTION READ ONLY with a short
@@ -128,7 +128,7 @@ WHERE r.rolname = current_user
 -- ============================================================================
 SELECT string_agg(line, E'\n' ORDER BY ord) FROM (VALUES
  (1,  '==============================================================================='),
- (2,  ' PostgreSQL first look - read-only, safe to run during normal operation'),
+ (2,  ' PostgreSQL check: OK, LOOK, FIX - read-only, safe to run during normal operation'),
  (3,  format(' database: %s    role: %s    server: PostgreSQL %s    mode: %s',
              current_database(), current_user, current_setting('server_version'),
              CASE WHEN pg_is_in_recovery() THEN 'standby (in recovery)' ELSE 'primary' END)),
@@ -1694,7 +1694,7 @@ SELECT '  note: a deadlock is two transactions each waiting for a lock the other
 
 \echo
 \echo ===============================================================================
-\echo end of first look
+\echo end of report
 \echo ===============================================================================
 
 COMMIT;

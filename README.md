@@ -1,10 +1,10 @@
-# pg-first-look
+# pg-ok-look-fix
 
 One SQL file that tells you in plain words how a PostgreSQL database is doing. You run it, it reads 21 things, and each one gets OK, LOOK or FIX with one sentence you can understand without being a database person.
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/stephanet88/pg-first-look/main/pg_first_look.sql
-psql -X -f pg_first_look.sql "postgresql://user@host:5432/yourdb" > first_look.txt
+curl -fsSLO https://raw.githubusercontent.com/stephanet88/pg-ok-look-fix/main/pg_ok_look_fix.sql
+psql -X -f pg_ok_look_fix.sql "postgresql://user@host:5432/yourdb" > result.txt
 ```
 
 ```
@@ -27,11 +27,11 @@ The whole example is in [example_output.txt](example_output.txt). The details an
 
 Version and end of support, transaction ids, tables where autovacuum is behind, long and forgotten transactions, replication slots, WAL archiving, data checksums, invalid, duplicate and unused indexes, foreign keys without an index, tables without a primary key, ids close to their limit, collation versions, extensions and PostGIS, unsafe settings, connections, temporary files and deadlocks.
 
-You can move the limits, for example `psql -X -v unused_index_mb=200 -f pg_first_look.sql ...`. The list is at the top of the file.
+You can move the limits, for example `psql -X -v unused_index_mb=200 -f pg_ok_look_fix.sql ...`. The list is at the top of the file.
 
 ## Tested on
 
-PostgreSQL 12 to 19 in Docker on every push, plus PostGIS 3.5. `smoke.sh` checks that a fresh database gets no false alarm. `test_first_look.py` makes each problem on purpose (a failed index build, a real deadlock, ids at 93 percent, a broken archive command) and looks for the right line. That one ran on 12, 14, 16, 17, 18 and 19.
+PostgreSQL 12 to 19 in Docker on every push, plus PostGIS 3.5. `smoke.sh` checks that a fresh database gets no false alarm. `test_ok_look_fix.py` makes each problem on purpose (a failed index build, a real deadlock, ids at 93 percent, a broken archive command) and looks for the right line. That one ran on 12, 14, 16, 17, 18 and 19.
 
 ## What it can't tell you
 

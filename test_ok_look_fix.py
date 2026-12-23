@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end tests for pg_first_look.sql.
+"""End-to-end tests for pg_ok_look_fix.sql.
 
 Starts temporary PostgreSQL servers (one at a time), makes each problem on
 purpose in its own database, runs:
 
-    psql -X [-v name=value ...] -f pg_first_look.sql "<connection>"
+    psql -X [-v name=value ...] -f pg_ok_look_fix.sql "<connection>"
 
 and asserts the expected summary line and details show up. Also asserts that
 a fresh database shows no FIX (except the honest "end of support" FIX on
@@ -18,8 +18,8 @@ Servers:
     bin/initdb, bin/pg_ctl and bin/postgres.  We downloaded 12.22.0, 14.25.0,
     16.16.0, 17.12.0, 18.7.0 and 19.0.0 there.
 
-Usage:  .venv/bin/python test_first_look.py [server-label ...]
-        e.g. .venv/bin/python test_first_look.py 19.0.0 pgserver16.2
+Usage:  .venv/bin/python test_ok_look_fix.py [server-label ...]
+        e.g. .venv/bin/python test_ok_look_fix.py 19.0.0 pgserver16.2
 
 Requires: psql on PATH, psycopg (v3), and optionally pgserver.
 Before every server start the script checks /proc/meminfo: if less than 3 GB
@@ -38,10 +38,10 @@ from pathlib import Path
 import psycopg
 
 HERE = Path(__file__).resolve().parent
-SCRIPT = HERE / "pg_first_look.sql"
+SCRIPT = HERE / "pg_ok_look_fix.sql"
 PSQL = shutil.which("psql") or "psql"
 BIN_ROOT = Path(os.environ.get("PG_BIN_ROOT", "/tmp/pg-binaries"))
-TMP_ROOT = Path(os.environ.get("PG_TEST_TMP", "/tmp/pg-first-look-tests"))
+TMP_ROOT = Path(os.environ.get("PG_TEST_TMP", "/tmp/pg-ok-look-fix-tests"))
 PORT = 55440
 MEM_MIN_KB = 3 * 1024 * 1024
 
@@ -832,9 +832,9 @@ def test_postgis_stub(server):
     sql = extdir / "postgis--3.4.sql"
     new_db(server, db)
     try:
-        ctl.write_text("comment = 'stub for pg_first_look tests'\n"
+        ctl.write_text("comment = 'stub for pg_ok_look_fix tests'\n"
                        "default_version = '3.5'\nrelocatable = true\n")
-        sql.write_text("-- empty stub for pg_first_look tests\n")
+        sql.write_text("-- empty stub for pg_ok_look_fix tests\n")
         with admin_conn(server, db) as c:
             c.execute("CREATE EXTENSION postgis VERSION '3.4'")
         out, sm = clean_run(server, db)
@@ -922,7 +922,7 @@ def test_prepared(server):
         return None  # skip: server cannot prepare transactions
     db = "fix_prep"
     new_db(server, db)
-    name = "p_first_look_test"
+    name = "p_ok_look_fix_test"
     try:
         setup_db(server, db, ["CREATE TABLE p_t(id int PRIMARY KEY)"])
         with psycopg.connect(server.conninfo(db), autocommit=True) as c:

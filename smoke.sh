@@ -2,7 +2,7 @@
 # Runs the file on a fresh database and on one with three planted problems. Usage: ./smoke.sh "<connection>"
 set -eu
 c=$1
-psql -X -v ON_ERROR_STOP=1 -f pg_first_look.sql "$c" > fresh.txt 2> err.txt
+psql -X -v ON_ERROR_STOP=1 -f pg_ok_look_fix.sql "$c" > fresh.txt 2> err.txt
 cat fresh.txt | head -34
 [ ! -s err.txt ] || { cat err.txt; exit 1; }
 [ "$(grep -cE '^\[(OK  |LOOK|FIX )\]' fresh.txt)" = 21 ]
@@ -18,6 +18,6 @@ CREATE INDEX note_b ON child (id, parent_id);
 CREATE TABLE nokey (a int);
 ANALYZE;
 SQL
-psql -X -v ON_ERROR_STOP=1 -f pg_first_look.sql "$c" > planted.txt
+psql -X -v ON_ERROR_STOP=1 -f pg_ok_look_fix.sql "$c" > planted.txt
 for want in 'Duplicate idxs' 'FK indexes' 'Primary keys'; do grep -E "^\[LOOK\] $want" planted.txt; done
 echo "smoke ok"
