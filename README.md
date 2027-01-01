@@ -10,7 +10,7 @@ psql -X -f pg_ok_look_fix.sql "postgresql://user@host:5432/yourdb" > result.txt
 ```
 [OK  ] Transaction IDs    Transaction and multixact IDs are being frozen well before the wraparound limit
 [LOOK] WAL archiving      WAL archiving is off on this server, so it keeps no continuous WAL archive for point-in-time recovery.
-[FIX ] Invalid indexes    Index idx_orders_status on table public.orders is marked invalid or not ready; it still gets updated on writes, so drop it
+[FIX ] Invalid indexes    Index idx_orders_status on table public.orders is marked invalid or not ready; queries do not use it and it may still slow down writes.
 [LOOK] FK indexes         Foreign key order_items_order_id_fkey on table public.order_items (18 MB) has no index on its referencing column(s)
 ```
 
@@ -19,8 +19,8 @@ The whole example is in [example_output.txt](example_output.txt). The details an
 ## Is it safe?
 
 - It only reads. Everything runs inside `BEGIN TRANSACTION READ ONLY`, and each query stops after 10 seconds.
-- It never reads rows from your tables, and it doesn't print passwords, client addresses or the text of your queries. You can send the result to somebody without sending customer data. It does show names of tables, indexes, roles and databases.
-- No extension and no superuser. A normal user works. With `GRANT pg_monitor TO you` it sees more, and it tells you what it couldn't see.
+- It never reads rows from your tables, and it doesn't print passwords, client addresses or the text of your queries (unless you ask for that text with `-v show_queries=1`). You can send the result to somebody without sending customer data. It does show names of tables, columns, indexes, sequences, roles and databases, and the highest id of a table that is running out of numbers.
+- No extension and no superuser. A normal user works. With `GRANT pg_monitor TO you` it sees more, and it tells you what it couldn't see. If a query takes too long or a table is locked, that line says "Not checked".
 - Read the file first. It's one file, with a reason and a link to the PostgreSQL documentation next to every limit.
 
 ## What it looks at
@@ -31,7 +31,9 @@ You can move the limits, for example `psql -X -v unused_index_mb=200 -f pg_ok_lo
 
 ## Tested on
 
-PostgreSQL 12 to 19 in Docker on every push, plus PostGIS 3.5. `smoke.sh` checks that a fresh database gets no false alarm. `test_ok_look_fix.py` makes each problem on purpose (a failed index build, a real deadlock, ids at 93 percent, a broken archive command) and looks for the right line. That one ran on 12, 14, 16, 17, 18 and 19.
+PostgreSQL 12 to 19 in Docker on every push, plus PostGIS 3.5. `smoke.sh` checks that a fresh database gets no false alarm. `test_ok_look_fix.py` makes each problem on purpose (a failed index build, a real deadlock, ids at 93 percent, a broken archive command, 1.7 billion old transactions) and looks for the right line. It runs on 12 to 19 on every push too. A few problems are only made on one version, for example the standby on 19.
+
+I haven't run it on a managed service yet. On Neon it knows that `fsync` is off on purpose. If you try it on RDS, Aurora, Cloud SQL, Azure or Supabase, tell me how it went.
 
 ## What it can't tell you
 

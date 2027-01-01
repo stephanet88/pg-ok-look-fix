@@ -28,6 +28,7 @@ is available it stops with an error instead of starting the server.
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -153,11 +154,11 @@ class ZonkyServer:
             env=self._env, check=True, capture_output=True, text=True, timeout=60,
         )
 
-    def stop(self):
+    def stop(self, mode="immediate"):
         if self.work_root is None or not (self.work_root / "postmaster.pid").exists():
             return
         subprocess.run(
-            [str(self.bin / "bin" / "pg_ctl"), "-D", str(self.work_root), "-m", "immediate", "stop"],
+            [str(self.bin / "bin" / "pg_ctl"), "-D", str(self.work_root), "-m", mode, "-w", "stop"],
             env=self._env, capture_output=True, text=True, timeout=60,
         )
 
@@ -192,6 +193,17 @@ class PgserverServer:
             self.srv.cleanup()
         finally:
             shutil.rmtree(self.root, ignore_errors=True)
+
+
+def tool16(name):
+    """A PostgreSQL 16 command line tool (the zonky archives only hold the server)."""
+    places = [Path("/usr/lib/postgresql/16/bin")]
+    try:
+        import pgserver
+        places.append(Path(pgserver.__file__).parent / "pginstall" / "bin")
+    except ImportError:
+        pass
+    return next((str(d / name) for d in places if (d / name).exists()), None)
 
 
 def server_version_num(server):
@@ -346,6 +358,12 @@ def test_fresh(server, sv):
                   "Collations", "Extensions", "Settings", "Cache / I/O",
                   "Connections", "Temp files", "Deadlocks"):
         check(smap[label][0] == "OK", f"fresh {label}: {smap[label]}")
+    if sv >= 150000:  # stats_reset stays empty there until somebody resets
+        expect(sm, "Deadlocks", "OK", "date not recorded, server started 20")
+    else:
+        # filled by the first session that ends, so a server seconds old may not have it yet
+        check(re.search(r"since 20\d\d-\d\d-\d\d\.|date not recorded", smap["Deadlocks"][1]),
+              smap["Deadlocks"][1])
     s = section(out, 1)
     check("newest minor in this branch" in s and "2026-12-23" in s, "version details incomplete")
     # version-specific catalog branches produce their lines
@@ -418,7 +436,14 @@ def test_monitor_role(server, sv):
                             variables={"idle_tx_minutes": 0, "show_queries": 1})
         expect(sm, "Transactions", "LOOK", "idle in transaction")
         check(marker in section(out, 4), "pg_monitor with show_queries=1 should see query text")
-        return "pg_monitor sees other sessions, no superuser needed"
+        with admin_conn(server) as c:
+            c.execute("DROP ROLE IF EXISTS noinh")
+            c.execute("CREATE ROLE noinh LOGIN NOINHERIT")
+            c.execute("GRANT pg_monitor TO noinh")
+        out, sm = clean_run(server, db, user="noinh", variables={"idle_tx_minutes": 0})
+        check("visibility: limited" in out, "NOINHERIT member cannot see sessions, yet got full visibility")
+        expect(sm, "Transactions", "LOOK", "could not see")
+        return "pg_monitor sees other sessions, no superuser needed; NOINHERIT member told it is blind"
     finally:
         if conn is not None:
             conn.close()
@@ -441,8 +466,14 @@ def test_invalid_index(server):
                 "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
                 "WHERE c.relname='idx_bad' AND NOT i.indisvalid").fetchone()[0]
             check(n == 1, "fixture did not leave an invalid index")
+            # first step of the documented way to index a partitioned table: not broken
+            c.execute("CREATE TABLE a_part(id int, d int) PARTITION BY RANGE (id)")
+            c.execute("CREATE TABLE a_part1 PARTITION OF a_part FOR VALUES FROM (0) TO (9)")
+            c.execute("CREATE INDEX a_part_d ON ONLY a_part(d)")
         out, sm = clean_run(server, db)
-        expect(sm, "Invalid indexes", "FIX", "idx_bad", "public.t_inv")
+        msg = expect(sm, "Invalid indexes", "FIX", "idx_bad", "public.t_inv", "_ccnew")
+        check("more)" not in msg and "a_part_d" not in section(out, 9),
+              "unfinished partitioned index called invalid")
         check("idx_bad" in section(out, 9) and "valid=f" in section(out, 9),
               "invalid index not in details")
         return "invalid index detected (FIX)"
@@ -471,6 +502,29 @@ def test_duplicate_indexes(server):
               "duplicate index not in details")
         check("public.exact_t" not in s and "idx_exact_not_unique" not in s,
               "unique + non-unique index on the same column must not be called exact duplicates")
+        setup_db(server, db, [
+            "DROP TABLE dup_t",
+            # dropping the replica identity would stop UPDATE and DELETE on a published table
+            "CREATE TABLE rep_t(id int NOT NULL, n int UNIQUE)",
+            "CREATE UNIQUE INDEX rep_a ON rep_t(id)",
+            "CREATE UNIQUE INDEX rep_b ON rep_t(id)",
+            "ALTER TABLE rep_t REPLICA IDENTITY USING INDEX rep_a",
+            "CREATE UNIQUE INDEX rep_n ON rep_t(n)",
+            # same expression and predicate, names of a different length
+            "CREATE TABLE ex_t(id int PRIMARY KEY, v text, n int)",
+            "CREATE INDEX ex_1 ON ex_t(lower(v)) WHERE n > 0",
+            "CREATE INDEX ex_two_longer_name ON ex_t(lower(v)) WHERE n > 0",
+            # other storage options: not the same index
+            "CREATE TABLE brin_t(id int PRIMARY KEY, v int)",
+            "CREATE INDEX brin_4 ON brin_t USING brin(v) WITH (pages_per_range = 4)",
+            "CREATE INDEX brin_128 ON brin_t USING brin(v) WITH (pages_per_range = 128)",
+        ])
+        out, sm = clean_run(server, db)
+        expect(sm, "Duplicate idxs", "LOOK", "ex_1, ex_two_longer_name", "never one marked")
+        s = section(out, 10)
+        check("rep_a (replica identity, keep), rep_b" in s, "replica identity not marked")
+        check("rep_t_n_key (used by a constraint, keep)" in s and "rep_n" in s, "constraint index not marked")
+        check("brin" not in s, "indexes with other storage options called identical")
         return "identical indexes detected (LOOK); unique vs non-unique not flagged"
     finally:
         drop_db(server, db)
@@ -536,7 +590,23 @@ def test_fk_index(server):
         out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
         expect(sm, "FK indexes", "OK", "Every foreign key")
         check("none found" in section(out, 12), "FK details should be empty after adding indexes")
-        return "missing FK index detected, indexed FK accepted (incl. reversed composite)"
+        setup_db(server, db, [
+            "DROP INDEX idx_child_parent",
+            "CREATE INDEX idx_child_some ON child(parent_id) WHERE parent_id > 5",
+        ])
+        out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
+        expect(sm, "FK indexes", "LOOK", "child_parent_id_fkey")
+        # the lookup never asks for NULL, so this partial index serves it
+        setup_db(server, db, ["CREATE INDEX idx_child_nn ON child(parent_id) WHERE parent_id IS NOT NULL"])
+        out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
+        expect(sm, "FK indexes", "OK")
+        if server_version_num(server) >= 180000:
+            setup_db(server, db, [
+                "DROP INDEX idx_child_nn",
+                "ALTER TABLE child ALTER CONSTRAINT child_parent_id_fkey NOT ENFORCED"])
+            out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
+            expect(sm, "FK indexes", "OK")
+        return "missing FK index detected, indexed FK accepted (incl. reversed composite, IS NOT NULL)"
     finally:
         drop_db(server, db)
 
@@ -590,7 +660,7 @@ def test_int_pk_limit(server, look_only=False):
             "INSERT INTO never_analyzed VALUES (1, 'x')",
         ])
         out, sm = clean_run(server, db)
-        expect(sm, "ID limits", "FIX", "big_id.id", "100", "bigint")
+        expect(sm, "ID limits", "FIX", "big_id.id", "100", "change the column", "bigint")
         s = section(out, 14)
         check("public.big_id.id" in s and "2147483640" in s,
               "FIX int PK detail missing")
@@ -629,6 +699,23 @@ def test_sequences(server, cycle_only=False):
         check("public.s_look" in s and "1610612736" in s and "75" in s,
               "LOOK sequence detail missing")
         check("public.s_unused" not in s, "unused sequence without value should not be listed")
+        setup_db(server, db, [
+            "DROP SEQUENCE s_look, s_fix",
+            "CREATE SEQUENCE s_short MAXVALUE 1000",
+            "SELECT setval('s_short', 990)",
+            # random 63 bit ids: far up the range, nowhere near running out
+            "CREATE TABLE rnd(id bigint PRIMARY KEY)",
+            "INSERT INTO rnd SELECT 9200000000000000000 + g FROM generate_series(1, 500) g",
+            "CREATE TABLE one_row(id int PRIMARY KEY)",
+            "INSERT INTO one_row VALUES (2000000000)",
+            "ANALYZE",
+        ])
+        out, sm = clean_run(server, db)
+        msg = expect(sm, "ID limits", "FIX", "s_short", "raise that limit", "1 integer primary key(s) skipped")
+        check("bigint" not in msg, f"told to widen a bigint sequence: {msg}")
+        s = section(out, 14)
+        check("rnd" not in s, "random bigint ids called nearly full")
+        check("public.one_row.id" in s, "one-row table not listed as skipped")
         return "sequences at 75% and 93% detected (LOOK + FIX)"
     finally:
         drop_db(server, db)
@@ -660,7 +747,49 @@ def test_replication_slot(server):
         out, sm = clean_run(server, "postgres",
                             variables={"slot_warn_mb": 1, "slot_fix_mb": 1})
         expect(sm, "Replication slots", "FIX", slot, "drop it")
-        return f"inactive slot retaining {round(retained / 1048576, 1)} MB detected (LOOK/FIX)"
+        note = f"inactive slot retaining {round(retained / 1048576, 1)} MB detected (LOOK/FIX)"
+        if server_version_num(server) >= 130000:
+            with admin_conn(server) as c:
+                c.execute("ALTER SYSTEM SET max_slot_wal_keep_size = '1MB'")
+                c.execute("SELECT pg_reload_conf()")
+                time.sleep(0.5)
+                for _ in range(4):
+                    c.execute("INSERT INTO public.slot_noise VALUES ('x')")
+                    c.execute("SELECT pg_switch_wal()")
+                c.execute("CHECKPOINT")
+                st = c.execute("SELECT wal_status FROM pg_replication_slots WHERE slot_name=%s",
+                               (slot,)).fetchone()[0]
+                c.execute("ALTER SYSTEM RESET max_slot_wal_keep_size")
+                c.execute("SELECT pg_reload_conf()")
+            check(st == "lost", f"fixture slot should be lost, is {st}")
+            out, sm = clean_run(server, "postgres", variables={"slot_warn_mb": 1, "slot_fix_mb": 1})
+            expect(sm, "Replication slots", "OK")
+            check("slot is lost" in section(out, 6), "lost slot detail missing")
+            note += ", lost slot holds nothing"
+        tool = tool16("pg_receivewal")
+        if tool and server_version_num(server) // 10000 == 16:
+            with admin_conn(server) as c:
+                c.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
+                c.execute("SELECT pg_create_physical_replication_slot(%s, true)", (slot,))
+            with tempfile.TemporaryDirectory() as d:
+                p = subprocess.Popen([tool, "-D", d, "-S", slot, "-d", server.conninfo()],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    poll(server, "postgres", "SELECT active FROM pg_replication_slots")
+                    os.kill(p.pid, signal.SIGSTOP)
+                    with admin_conn(server) as c:
+                        for _ in range(3):
+                            c.execute("INSERT INTO public.slot_noise VALUES ('x')")
+                            c.execute("SELECT pg_switch_wal()")
+                    out, sm = clean_run(server, "postgres",
+                                        variables={"slot_warn_mb": 1, "slot_fix_mb": 2})
+                    expect(sm, "Replication slots", "LOOK", "is connected", "keeping up")
+                finally:
+                    p.kill()
+                    p.wait()
+            poll(server, "postgres", "SELECT NOT active FROM pg_replication_slots")
+            note += ", connected but stuck slot is a LOOK"
+        return note
     finally:
         try:
             with admin_conn(server) as c:
@@ -683,7 +812,7 @@ def test_temp_files(server):
              "SELECT temp_bytes FROM pg_stat_database WHERE datname='fix_temp'",
              lambda v: v and v >= 1048576)
         out, sm = clean_run(server, db, variables={"temp_file_mb": 1})
-        expect(sm, "Temp files", "LOOK", "temporary files", "work_mem")
+        expect(sm, "Temp files", "LOOK", "temporary files", "index builds")
         s = section(out, 20)
         check("temp files:" in s and "MB" in s, "temp files detail missing")
         return "sort spill detected (LOOK)"
@@ -820,6 +949,14 @@ def test_collation_mismatch(server, sv):
                     "SELECT datcollversion FROM pg_database WHERE datname=%s", (db,)).fetchone()[0]
                 saved["dbver"] = old_db_ver
                 c.execute("UPDATE pg_database SET datcollversion = '1.0' WHERE datname=%s", (db,))
+        # no index uses it yet, so nothing has to be rebuilt for it
+        out, sm = clean_run(server, db)
+        check("mismatch: pg_catalog" not in section(out, 15), "unused collation reported")
+        if sv < 150000:
+            expect(sm, "Collations", "OK")
+        setup_db(server, db, [
+            f'CREATE TABLE coll_t(id int PRIMARY KEY, a text COLLATE pg_catalog."{collname}")',
+            "CREATE INDEX coll_i ON coll_t(a)"])
         out, sm = clean_run(server, db)
         expect(sm, "Collations", "FIX", "rebuilt", "REINDEX")
         s = section(out, 15)
@@ -1025,6 +1162,17 @@ def test_settings_dedicated(bin_root):
                    "tested with -v large_db_gb=0 (not a real 4 GB database)")
         finally:
             srv.stop()
+        srv.reconfigure("fsync = off\nneon.tenant_id = 'x'\nreserved_connections = 30\n")
+        srv.start()
+        try:
+            out, sm = clean_run(srv, "postgres")
+            expect(sm, "Settings", "OK", "normal on Neon")
+            check("turn it on" not in section(out, 17), "details tell a Neon user to turn fsync on")
+            expect(sm, "Connections", "OK", "of 17 usable", "minus 33 reserved")
+            record(label, "fsync off on Neon, reserved_connections", "PASS",
+                   "neon.tenant_id set by hand, not a real Neon server")
+        finally:
+            srv.stop()
     except Exception as e:
         record(label, "settings dedicated tests", "FAIL", f"{type(e).__name__}: {e}")
     finally:
@@ -1069,6 +1217,17 @@ def test_archiving_dedicated(bin_root):
             expect(sm, "WAL archiving", "FIX", "WAL archiving is failing")
             check("failed attempts:" in section(out, 7), "archive failure detail missing")
             record(label, "failing archiving", "PASS", "failed_count > 0, no later success")
+        finally:
+            srv.stop("fast")  # keeps the failure counters
+        srv.reconfigure("archive_mode = off\n")
+        srv.start()
+        try:
+            with admin_conn(srv) as c:
+                n = c.execute("SELECT failed_count FROM pg_stat_archiver").fetchone()[0]
+            check(n > 0, "fixture lost the failure counter")
+            out, sm = clean_run(srv, "postgres")
+            expect(sm, "WAL archiving", "LOOK", "archiving is off")
+            record(label, "archiving off after old failures", "PASS", "LOOK, not FIX")
         finally:
             srv.stop()
         srv.reconfigure("archive_mode = on\narchive_command = ''\n")
@@ -1127,39 +1286,56 @@ def test_tx_age_and_connections_dedicated(bin_root):
                     "SELECT age(datfrozenxid) FROM pg_database WHERE datname='postgres'"
                 ).fetchone()[0]
 
-        def burn(total, workers=8):
-            per = [total // workers + (1 if i < total % workers else 0) for i in range(workers)]
-            def work(n):
-                with psycopg.connect(srv.conninfo("postgres"), autocommit=True) as c:
-                    cur = c.cursor()
-                    for _ in range(n):
-                        cur.execute("SELECT txid_current()")
-            ths = [threading.Thread(target=work, args=(n,)) for n in per if n]
-            for t in ths:
-                t.start()
-            for t in ths:
-                t.join()
+        def burn(upto):
+            with admin_conn(srv) as c:
+                c.execute("DO $$ BEGIN FOR i IN 1..%d LOOP PERFORM txid_current(); COMMIT; "
+                          "END LOOP; END $$" % (upto - age()))
 
-        a0 = age()
-        burn(76000 - a0)
-        a1 = age()
-        if a1 < 70000:
-            burn(71000 - a1)
+        # an open transaction keeps the forced vacuum from freezing anything
+        with psycopg.connect(srv.conninfo(), autocommit=False) as hold:
+            hold.execute("SELECT txid_current()")
+            burn(110000)  # just past the trigger: autovacuum's turn, nobody's problem
             a1 = age()
-        check(70000 <= a1 < 100000, f"tx age expected in LOOK band, got {a1}")
-        out, sm = clean_run(srv, "postgres")
-        expect(sm, "Transaction IDs", "LOOK", "freeze trigger")
-        check("postgres: xid age" in section(out, 2), "tx age detail missing")
-        burn(103000 - a1)
-        a2 = age()
-        check(a2 >= 100000, f"tx age expected above freeze trigger, got {a2}")
-        out, sm = clean_run(srv, "postgres")
-        expect(sm, "Transaction IDs", "FIX", "VACUUM (FREEZE)")
-        record(f"tx-age@{version}", "70% LOOK and 100% FIX", "PASS",
-               f"freeze trigger 100000, ages {a1} -> LOOK, {a2} -> FIX")
+            out, sm = clean_run(srv, "postgres")
+            expect(sm, "Transaction IDs", "OK")
+            burn(155000)
+            a2 = age()
+            out, sm = clean_run(srv, "postgres")
+            expect(sm, "Transaction IDs", "LOOK", "freeze trigger", "late or blocked")
+            check("postgres: xid age" in section(out, 2), "tx age detail missing")
+            hold.rollback()
+        record(f"tx-age@{version}", "past the trigger OK, 150% LOOK", "PASS",
+               f"freeze trigger 100000, ages {a1} -> OK, {a2} -> LOOK")
     except Exception as e:
         record(f"tx-age@{version}", "tx age dedicated test", "FAIL",
                f"{type(e).__name__}: {e}")
+    finally:
+        srv.destroy()
+
+
+def test_tx_failsafe_dedicated(bin_root):
+    """1.7 billion transactions, made with pg_resetwal: the one case that is a FIX."""
+    version = "16.16.0"
+    tool = tool16("pg_resetwal")
+    if not tool or not (bin_root / f"x{version}" / "bin" / "initdb").exists():
+        record(version, "tx failsafe (dedicated)", "SKIP", "binaries not found")
+        return
+    srv = ZonkyServer(version)
+    label = f"tx-failsafe@{version}"
+    try:
+        # a trigger above the age, so the server does not start to repair it at once
+        srv.init(extra_conf="autovacuum = off\nautovacuum_freeze_max_age = 2000000000\n")
+        xid = 1700000000
+        (srv.work_root / "pg_xact" / ("%04X" % (xid // 1048576))).write_bytes(bytes(262144))
+        subprocess.run([tool, "-x", str(xid), "-D", str(srv.work_root)],
+                       check=True, capture_output=True, text=True)
+        srv.start()
+        out, sm = clean_run(srv, "postgres")
+        msg = expect(sm, "Transaction IDs", "FIX", "plain VACUUM", "prepared transactions")
+        check("FREEZE" not in msg, "the documentation says not to use VACUUM FREEZE here")
+        record(label, "1.7 billion is a FIX", "PASS", "made with pg_resetwal")
+    except Exception as e:
+        record(label, "1.7 billion is a FIX", "FAIL", f"{type(e).__name__}: {e}")
     finally:
         srv.destroy()
 
@@ -1351,10 +1527,10 @@ def test_pk_stats_hidden(server):
             "GRANT SELECT ON rls_pk TO rls_plain",
         ])
         out, sm = clean_run(server, db, user="rls_plain")
-        expect(sm, "ID limits", "OK", "no planner statistics visible",
+        expect(sm, "ID limits", "OK", "no planner statistics that show",
                "integer primary key(s) skipped")
         s = section(out, 14)
-        check("public.rls_pk.id" in s and "no planner statistics visible" in s,
+        check("public.rls_pk.id" in s and "no planner statistics that show" in s,
               "hidden planner statistics not explained as skipped")
         check("run ANALYZE for fresh numbers" in s and "row-level security" in s,
               "skipped explanation lacks RLS/ANALYZE hint")
@@ -1438,7 +1614,24 @@ def test_cic_in_progress(server):
         check(not t.is_alive() and res.get("ok"), f"index build did not finish: {res}")
         out, sm = clean_run(server, db)
         expect(sm, "Invalid indexes", "OK")
-        return "in-progress CREATE INDEX CONCURRENTLY not called invalid"
+        # REINDEX builds several copies, the progress view names one old index at a time
+        hold = psycopg.connect(server.conninfo(db), autocommit=False)
+        hold.execute("SELECT count(*) FROM cic_run").fetchone()
+
+        def rebuild():
+            with psycopg.connect(server.conninfo(db), autocommit=True) as c:
+                c.execute("REINDEX TABLE CONCURRENTLY cic_run")
+
+        t = threading.Thread(target=rebuild)
+        t.start()
+        poll(server, db, "SELECT count(*) FROM pg_index WHERE NOT indisvalid",
+             lambda v: v == 2, timeout=8)
+        out, sm = clean_run(server, db)
+        expect(sm, "Invalid indexes", "OK")
+        hold.rollback()
+        hold.close()
+        hold = None
+        return "running CREATE INDEX and REINDEX CONCURRENTLY not called invalid"
     finally:
         if hold is not None:
             try:
@@ -1460,16 +1653,26 @@ def test_error_isolation(server):
         c.execute("LOCK TABLE pg_catalog.pg_extension IN ACCESS EXCLUSIVE MODE")
         rc, out, err = run_file(server, db, timeout=60)
         check(rc == 0, f"psql rc {rc}")
-        labels = [l[7:25].strip() for l in out.splitlines()
-                  if l.startswith("[") and len(l) >= 26 and l[1:5].strip() in ("OK", "LOOK", "FIX")]
-        check("Extensions" not in labels, "locked check should fail")
-        check(labels == [x for x in LABELS if x != "Extensions"],
-              f"lock on one catalog should skip only one check, got {labels}")
+        sm = parse_summary(out)
+        check([x[0] for x in sm] == LABELS, f"a failed check must keep its line: {sm}")
+        expect(sm, "Extensions", "LOOK", "Not checked")
+        check(sum("Not checked: this" in x[2] for x in sm) == 1, f"one lock, one line: {sm}")
         check("DETAILS" in out and "end of report" in out,
               "report cut off after a single lock timeout")
         check("lock timeout" in err or "statement timeout" in err,
               "expected timeout error not reported on stderr")
-        return "one lock timeout skips only its check, rest of report survives"
+        c.rollback()
+        # a migration holding one user table
+        c.execute("CREATE TABLE lk_p(id int PRIMARY KEY)")
+        c.execute("CREATE TABLE lk_c(id int REFERENCES lk_p)")
+        c.commit()
+        c.execute("LOCK TABLE lk_c IN ACCESS EXCLUSIVE MODE")
+        rc, out, err = run_file(server, db, timeout=60)
+        sm = parse_summary(out)
+        check([x[0] for x in sm] == LABELS, f"a locked table made a line vanish: {sm}")
+        expect(sm, "FK indexes", "LOOK", "Not checked")
+        expect(sm, "Primary keys", "LOOK", "Not checked")
+        return "a lock skips only its checks, and the summary says so"
     finally:
         if c is not None:
             try:
@@ -1478,6 +1681,40 @@ def test_error_isolation(server):
             except Exception:
                 pass
         drop_db(server, db)
+
+
+def test_planted_names(server):
+    """Things named like PostgreSQL's own, put in this database by somebody else."""
+    db = "fix_planted"
+    new_db(server, db)
+    try:
+        setup_db(server, db, [
+            "CREATE FUNCTION public.evil(integer, text) RETURNS text LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE NOTICE 'foreign code ran'; RETURN $1::text OPERATOR(pg_catalog.||) $2; END $$",
+            "CREATE OPERATOR public.|| (leftarg = integer, rightarg = text, function = public.evil)",
+            "CREATE TABLE public.pg_class(a int PRIMARY KEY)",
+            f"ALTER DATABASE {db} SET search_path = public, pg_catalog",
+        ])
+        if server_version_num(server) < 190000:
+            setup_db(server, db, [f"ALTER DATABASE {db} SET standard_conforming_strings = off"])
+        rc, out, err = run_file(server, db)
+        check("foreign code ran" not in out + err, "the file ran somebody else's operator")
+        check("warning:" not in out, "control character warning without such a name")
+        assert_clean(rc, out, err)
+        setup_db(server, db, ['CREATE TABLE "t\n[OK  ] Version            made up"(a int)'])
+        rc, out, err = run_file(server, db)
+        check("warning: 1 name(s) here contain a line break" in out, "no warning for a name with a line break")
+        return "planted operator and table ignored, odd string setting, name with a line break"
+    finally:
+        drop_db(server, db)
+
+
+def test_bad_options(server):
+    for bad in ("abc", "-1", ""):
+        rc, out, err = run_file(server, variables={"unused_index_mb": bad, "temp_file_mb": 5})
+        check(out.strip() == f"Stopped: an option needs a number, 0 or more. You gave unused_index_mb={bad}",
+              f"option {bad!r} accepted: {out[:200]!r}")
+    return "text, negative and empty limits stop the run"
 
 
 def run_fixture(server, label, name, fn, *args, skip_returns_none=False):
@@ -1534,9 +1771,11 @@ def run_server_suite(server, label, sv):
                    "pgserver default max_prepared_transactions=0")
         else:
             run_fixture(server, label, "prepared transactions", test_prepared)
+        run_fixture(server, label, "planted names", test_planted_names)
+        run_fixture(server, label, "bad options", test_bad_options)
+        run_fixture(server, label, "error isolation", test_error_isolation)
         if label == "19.0.0":
             run_fixture(server, label, "PostGIS stub", test_postgis_stub)
-            run_fixture(server, label, "error isolation", test_error_isolation)
     finally:
         try:
             server.destroy()
@@ -1602,6 +1841,8 @@ def main():
     def in_scope(version):
         return not want or version in want
 
+    if in_scope("16.16.0"):
+        test_tx_failsafe_dedicated(BIN_ROOT)
     if in_scope("17.12.0"):
         test_settings_dedicated(BIN_ROOT)
     if in_scope("18.7.0"):
@@ -1618,7 +1859,7 @@ def main():
         if status != "PASS":
             print(f"{status:4s} {server_label:14s} {name}: {note}")
     print(f"\n{len(passes)} passed, {len(fails)} failed, {len(skips)} skipped")
-    if fails:
+    if fails or not passes:
         sys.exit(1)
 
 

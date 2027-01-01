@@ -1,0 +1,19 @@
+name: problems
+on: [push, pull_request]
+jobs:
+  made_on_purpose:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["12.22.0", "13.23.0", "14.25.0", "15.20.0", "16.16.0", "17.12.0", "18.7.0", "19.0.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: get the PostgreSQL ${{ matrix.version }} server
+        run: |
+          v=${{ matrix.version }}; n=embedded-postgres-binaries-linux-amd64
+          curl -fsSL -o pg.jar "https://repo1.maven.org/maven2/io/zonky/test/postgres/$n/$v/$n-$v.jar"
+          unzip -q pg.jar -d jar && mkdir -p "/tmp/pg-binaries/x$v"
+          tar -xJf jar/*.txz -C "/tmp/pg-binaries/x$v"
+      - run: pip install "psycopg[binary]"
+      - run: python test_ok_look_fix.py ${{ matrix.version }}

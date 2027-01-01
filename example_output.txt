@@ -1,47 +1,49 @@
 ===============================================================================
  PostgreSQL check: OK, LOOK, FIX - read-only, safe to run during normal operation
- database: shop    role: shop_app    server: PostgreSQL 16.16    mode: primary
- run at: 2026-12-23 08:23 CET    release list used: postgresql.org/support/versioning, checked 2026-12-23
+ database: shop    role: shop_app    server: PostgreSQL 17.12    mode: primary
+ run at: 2027-01-01 19:20 CET    release list used: postgresql.org/support/versioning, checked 2026-12-23
  visibility: full (superuser, pg_monitor or pg_read_all_stats); planner statistics and sequence values are visible only for objects this role has privileges on
 ===============================================================================
 
 SUMMARY (OK = fine, LOOK = worth checking, FIX = should be fixed)
 
-[OK  ] Version            PostgreSQL 16.16 is supported until 2028-11-09 and is the newest update for this version (list checked 2026-12-23).
-[OK  ] Transaction IDs    Transaction and multixact IDs are being frozen well before the wraparound limit (oldest database: postgres, transaction ID age 27 of 200000000).
+[OK  ] Version            PostgreSQL 17.12 is supported until 2029-11-08 and is the newest update for this version (list checked 2026-12-23).
+[OK  ] Transaction IDs    Transaction and multixact IDs are being frozen well before the wraparound limit (oldest database: postgres, transaction age 62 of 200000000).
 [OK  ] Autovacuum         No table has a large backlog of dead rows waiting for autovacuum.
 [OK  ] Transactions       No other session has been open longer than 30 minutes (active) or idle inside a transaction longer than 5 minutes.
 [OK  ] Prepared txns      There are no prepared transactions waiting to be committed or rolled back.
 [OK  ] Replication slots  No replication slots are defined on this server.
 [LOOK] WAL archiving      WAL archiving is off on this server, so it keeps no continuous WAL archive for point-in-time recovery. A backup may still exist elsewhere (provider snapshot, pg_basebackup or another tool); only a test restore proves it.
-[LOOK] Data checksums     Data checksums are off, so a damaged page on disk may go unnoticed; enabling them is worth it on a new cluster (PostgreSQL 18+ does so by default) or during a planned offline pg_checksums run.
-[FIX ] Invalid indexes    Index idx_orders_status on table public.orders is marked invalid or not ready; it still gets updated on writes, so drop it (DROP INDEX CONCURRENTLY) or rebuild it (REINDEX INDEX CONCURRENTLY).
+[LOOK] Data checksums     Data checksums are off, so a damaged page on disk may go unnoticed; enabling them is worth it on a new cluster (PostgreSQL 18+ does so by default) or during a planned offline pg_checksums run (not possible on most managed services).
+[FIX ] Invalid indexes    Index idx_orders_status on table public.orders is marked invalid or not ready; queries do not use it and it may still slow down writes. Drop it (DROP INDEX CONCURRENTLY), or rebuild it (REINDEX INDEX CONCURRENTLY) unless its name ends in _ccnew or _ccold.
 [OK  ] Duplicate idxs     No two indexes on the same table have the same definition.
-[OK  ] Unused indexes     No index of 50 MB or more has gone unused since statistics began (2026-12-23).
+[OK  ] Unused indexes     No index of 50 MB or more has gone unused since statistics began (date not recorded, server started 2027-01-01).
 [LOOK] FK indexes         Foreign key order_items_order_id_fkey on table public.order_items (18 MB) has no index on its referencing column(s) (order_id); deleting or changing a key in the parent table can scan the whole child table.
 [OK  ] Primary keys       Every user table has a primary key.
-[OK  ] ID limits          The fullest sequence or integer key is sequence public.products_id_seq at 0.0% of its range, below the 70% threshold.
-[OK  ] Collations         No collation version mismatch was found among the collations that record a version on this PostgreSQL release.
+[OK  ] ID limits          The fullest sequence or integer key is sequence public.order_items_id_seq at 0.0% of its range, below the 70% threshold.
+[OK  ] Collations         No collation version mismatch was found for this database or the collations its indexes use.
 [OK  ] Extensions         All installed extensions match the versions available on this server.
-[OK  ] Settings           Core safety settings are on (fsync, full_page_writes, autovacuum, track_counts) and shared_buffers is not the 128 MB default on a large database.
-[OK  ] Cache / I/O        100.0% of block requests were served from shared buffers (5088981 requests); this is an observation, not a grade, and low values after a restart or with big scans are normal.
-[OK  ] Connections        Connections in use: 1 of 97 usable slots (1.0%; max_connections 100 minus 3 reserved for superusers).
-[OK  ] Temp files         Queries in this database have written 3.3 MB to temporary files in 1 file(s) since 2026-12-23, below the 100 MB level worth a look.
-[OK  ] Deadlocks          No deadlocks recorded in this database since 2026-12-23.
+[OK  ] Settings           Core safety settings are on (fsync, full_page_writes, autovacuum, track_counts), and this is not a large database running on the 128 MB default of shared_buffers.
+[OK  ] Cache / I/O        99.8% of block requests were served from shared buffers (6793932 requests); this is an observation, not a grade, and low values after a restart or with big scans are normal.
+[OK  ] Connections        Connections in use: 1 of 27 usable slots (3.7%; max_connections 30 minus 3 reserved).
+[OK  ] Temp files         Queries in this database have written 15.2 MB to temporary files in 4 file(s) since its statistics began (date not recorded, server started 2027-01-01), below the 100 MB level worth a look.
+[OK  ] Deadlocks          No deadlocks recorded in this database since its statistics began (date not recorded, server started 2027-01-01).
 
 ===============================================================================
 DETAILS
 ===============================================================================
 
 --- 01 Version and support ---
-  running: PostgreSQL 16.16 (server_version_num 160016); end of support for this branch: 2028-11-09
-  newest minor in this branch: 16.16; list date: 2026-12-23; today: 2026-12-23
+  running: PostgreSQL 17.12 (server_version_num 170012); end of support for this branch: 2029-11-08
+  newest minor in this branch: 17.12; list date: 2026-12-23; today: 2027-01-01
   source: https://www.postgresql.org/support/versioning/
 
 --- 02 Transaction ID and multixact age ---
-  postgres: xid age 27 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
-  shop: xid age 27 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
-  note: LOOK at 70% and FIX at 100% of the freeze trigger (or at 1.6 billion, the default vacuum_failsafe_age); the wraparound point is about 2.1 billion.
+  postgres: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  shop: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  template1: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  template0: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  note: LOOK at 150% of the freeze trigger, FIX at 1.6 billion (the default vacuum_failsafe_age) or at 1 billion when that is twice the trigger; the wraparound point is about 2.1 billion.
 
 --- 03 Tables autovacuum is behind on ---
   none found
@@ -72,12 +74,13 @@ DETAILS
 
 --- 10 Duplicate indexes ---
   none found
-  note: compared on access method, key columns, operator classes, collations, sort options, expressions, predicate, uniqueness/exclusion and NULLS NOT DISTINCT; two indexes that differ in any of these are not treated as duplicates.
+  note: compared on access method, key columns, operator classes, collations, sort and storage options, expressions, predicate, uniqueness/exclusion and NULLS NOT DISTINCT; two indexes that differ in any of these are not treated as duplicates. Keep the ones marked "keep": a constraint or replication needs them.
 
 --- 11 Large indexes never used since statistics reset ---
   none found
-  statistics window: since 2026-12-23 08:23 CET; threshold 50 MB; unique/primary/exclusion indexes are excluded because they enforce rules even when never scanned.
+  statistics window: since its statistics began (date not recorded, server started 2027-01-01); threshold 50 MB; unique/primary/exclusion indexes are excluded because they enforce rules even when never scanned.
   warning about replicas: these counters only count queries that ran on this server. Queries served by a physical replica or another node are not counted here; on a standby they do not include the primary workload.
+  counters start at zero when an index is created, so an index created after that date has only been measured since its creation.
 
 --- 12 Foreign keys without an index on the child columns ---
   public.order_items  constraint order_items_order_id_fkey (order_id)  table size 18 MB -> no usable index on the referencing columns
@@ -89,14 +92,15 @@ DETAILS
 
 --- 14 Sequences and integer primary keys near their limit ---
   none above 70% of their range
-  note: sequence last_value comes from pg_sequences (NULL without USAGE/SELECT privilege on the sequence). Integer key maxima are approximated from planner statistics (pg_stats); run ANALYZE for fresh numbers. Tables this role cannot read, or that were never analyzed, appear only in the skipped list below.
+  note: sequence last_value comes from pg_sequences (NULL without USAGE/SELECT privilege, or for an unlogged sequence on a standby). Sequence percentages are progress from the start bound to the limit bound (max for ascending, min for descending). Integer key maxima are approximated from planner statistics (pg_stats); run ANALYZE for fresh numbers. Tables this role cannot read, whose planner statistics are hidden by privileges or row-level security, or that were never analyzed appear only in the skipped list below; for a partitioned table, run ANALYZE on the parent.
   thresholds: 70% LOOK, 90% FIX (a non-cycling sequence errors past its maximum; integer columns cannot hold larger values).
   no sequence values hidden by privileges
-  integer primary keys with no planner statistics yet (skipped): none
+  no unlogged sequences hidden on a standby
+  integer primary keys with no planner statistics that show their largest id (skipped; not analyzed, only a row or two, no SELECT privilege, or row-level security hides them; for a partitioned table ANALYZE the parent): none
 
 --- 15 Collation versions ---
-  database shop: database-level collation version is not recorded on PostgreSQL 16.16 (only named collations with a recorded version are checked)
-  no named collation mismatch
+  database shop: recorded collation version 2.31, system reports 2.31
+  no named collation mismatch among the collations your indexes use
   note: a mismatch appears after an operating system or collation library upgrade; rebuild affected text indexes (REINDEX) first, then run ALTER DATABASE ... REFRESH COLLATION VERSION or ALTER COLLATION ... REFRESH VERSION.
 
 --- 16 Extensions and PostGIS ---
@@ -105,26 +109,26 @@ DETAILS
   note: this lists extensions in the current database only; update an extension with ALTER EXTENSION ... UPDATE after reading its release notes, and upgrade PostGIS first when upgrading PostgreSQL.
 
 --- 17 Settings ---
-  fsync=on  full_page_writes=on  autovacuum=on  track_counts=on  shared_buffers=128.0 MB  database size=46.8 MB
+  fsync=on  full_page_writes=on  autovacuum=on  track_counts=on  shared_buffers=16.0 MB  database size=47.5 MB
   no unsafe settings found
 
 --- 18 Cache, WAL, checkpoints and I/O ---
-  shared-buffer hits: 5088972 of 5088981 block requests (100.0%) since 2026-12-23 08:23 CET; blks_read=9 blks_hit=5088972
+  shared-buffer hits: 6783373 of 6793932 block requests (99.8%) since its statistics began (date not recorded, server started 2027-01-01); blks_read=10559 blks_hit=6783373
   note: cache hit ratio counts PostgreSQL shared buffers only, not the operating system cache; it is not a score and resets with the statistics.
-  WAL: records=1277308 full-page-images=1442 bytes=104996310 wal_write=7059 wal_sync=52 write_ms=0.0 sync_ms=0.0
-  checkpoints: 0 timed, 0 requested; buffers written: checkpoint 0, backend 0, clean 0; checkpoint write time 0.0 ms, sync time 0.0 ms; bgwriter maxwritten_clean 0, allocated 6855 buffers
-  pg_stat_io totals: reads=1582 writes=1017 hits=5178894 evictions=0 fsyncs=0 (cluster-wide, since 2026-12-23 08:23)
+  WAL: records=1264138 full-page-images=1939 bytes=97745182 wal_write=11172 wal_sync=91 write_ms=0.0 sync_ms=0.0
+  checkpoints: 0 timed, 2 requested; buffers written by checkpointer: 1212; checkpointer write time 18.0 ms, sync time 268.0 ms; bgwriter cleaned 3406 buffers (maxwritten_clean 31), allocated 12426 buffers
+  pg_stat_io totals: reads=12195 writes=12249 hits=6874798 evictions=9553 fsyncs=347 (cluster-wide, since 2027-01-01 18:18)
 
 --- 19 Connections ---
-  connections in use: 1   max_connections: 100   superuser_reserved_connections: 3   usable slots: 97 (1.0%)
+  connections in use: 1   max_connections: 30   reserved: 3   usable slots: 27 (3.7%)
   counted from pg_stat_activity (client backends).
 
 --- 20 Temporary files ---
-  temp files: 1 file(s), 3.3 MB written since 2026-12-23 08:23 CET
+  temp files: 4 file(s), 15.2 MB written since its statistics began (date not recorded, server started 2027-01-01)
   note: all temporary files are counted regardless of log_temp_files, including sorts, hash joins and maintenance commands such as CREATE INDEX or VACUUM.
 
 --- 21 Deadlocks ---
-  deadlocks: 0 since 2026-12-23 08:23 CET
+  deadlocks: 0 since its statistics began (date not recorded, server started 2027-01-01)
   note: a deadlock is two transactions each waiting for a lock the other holds; PostgreSQL detects it and cancels one of them. Frequent deadlocks mean transactions lock rows in different orders.
 
 ===============================================================================
