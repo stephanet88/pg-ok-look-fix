@@ -1,22 +1,22 @@
 ===============================================================================
  PostgreSQL check: OK, LOOK, FIX - read-only, safe to run during normal operation
  database: shop    role: shop_app    server: PostgreSQL 17.12    mode: primary
- run at: 2027-01-01 19:20 CET    release list used: postgresql.org/support/versioning, checked 2026-12-23
+ run at: 2027-01-01 19:32 CET    release list used: postgresql.org/support/versioning, checked 2026-12-23
  visibility: full (superuser, pg_monitor or pg_read_all_stats); planner statistics and sequence values are visible only for objects this role has privileges on
 ===============================================================================
 
 SUMMARY (OK = fine, LOOK = worth checking, FIX = should be fixed)
 
 [OK  ] Version            PostgreSQL 17.12 is supported until 2029-11-08 and is the newest update for this version (list checked 2026-12-23).
-[OK  ] Transaction IDs    Transaction and multixact IDs are being frozen well before the wraparound limit (oldest database: postgres, transaction age 62 of 200000000).
+[OK  ] Transaction IDs    Transaction and multixact IDs are being frozen well before the wraparound limit (oldest database: postgres, transaction age 65 of 200000000).
 [OK  ] Autovacuum         No table has a large backlog of dead rows waiting for autovacuum.
 [OK  ] Transactions       No other session has been open longer than 30 minutes (active) or idle inside a transaction longer than 5 minutes.
 [OK  ] Prepared txns      There are no prepared transactions waiting to be committed or rolled back.
 [OK  ] Replication slots  No replication slots are defined on this server.
 [LOOK] WAL archiving      WAL archiving is off on this server, so it keeps no continuous WAL archive for point-in-time recovery. A backup may still exist elsewhere (provider snapshot, pg_basebackup or another tool); only a test restore proves it.
 [LOOK] Data checksums     Data checksums are off, so a damaged page on disk may go unnoticed; enabling them is worth it on a new cluster (PostgreSQL 18+ does so by default) or during a planned offline pg_checksums run (not possible on most managed services).
-[FIX ] Invalid indexes    Index idx_orders_status on table public.orders is marked invalid or not ready; queries do not use it and it may still slow down writes. Drop it (DROP INDEX CONCURRENTLY), or rebuild it (REINDEX INDEX CONCURRENTLY) unless its name ends in _ccnew or _ccold.
-[OK  ] Duplicate idxs     No two indexes on the same table have the same definition.
+[FIX ] Invalid indexes    Index idx_orders_status on table public.orders is marked invalid or not ready; queries do not use it and it may still slow down writes. Drop it (DROP INDEX CONCURRENTLY), or rebuild it (REINDEX INDEX CONCURRENTLY) unless its name ends in _ccnew or _ccold, with or without a number.
+[OK  ] Duplicate idxs     No identical index was found that could be dropped.
 [OK  ] Unused indexes     No index of 50 MB or more has gone unused since statistics began (date not recorded, server started 2027-01-01).
 [LOOK] FK indexes         Foreign key order_items_order_id_fkey on table public.order_items (18 MB) has no index on its referencing column(s) (order_id); deleting or changing a key in the parent table can scan the whole child table.
 [OK  ] Primary keys       Every user table has a primary key.
@@ -24,7 +24,7 @@ SUMMARY (OK = fine, LOOK = worth checking, FIX = should be fixed)
 [OK  ] Collations         No collation version mismatch was found for this database or the collations its indexes use.
 [OK  ] Extensions         All installed extensions match the versions available on this server.
 [OK  ] Settings           Core safety settings are on (fsync, full_page_writes, autovacuum, track_counts), and this is not a large database running on the 128 MB default of shared_buffers.
-[OK  ] Cache / I/O        99.8% of block requests were served from shared buffers (6793932 requests); this is an observation, not a grade, and low values after a restart or with big scans are normal.
+[OK  ] Cache / I/O        99.8% of block requests were served from shared buffers (6836103 requests); this is an observation, not a grade, and low values after a restart or with big scans are normal.
 [OK  ] Connections        Connections in use: 1 of 27 usable slots (3.7%; max_connections 30 minus 3 reserved).
 [OK  ] Temp files         Queries in this database have written 15.2 MB to temporary files in 4 file(s) since its statistics began (date not recorded, server started 2027-01-01), below the 100 MB level worth a look.
 [OK  ] Deadlocks          No deadlocks recorded in this database since its statistics began (date not recorded, server started 2027-01-01).
@@ -39,10 +39,10 @@ DETAILS
   source: https://www.postgresql.org/support/versioning/
 
 --- 02 Transaction ID and multixact age ---
-  postgres: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
-  shop: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
-  template1: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
-  template0: xid age 62 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  postgres: xid age 65 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  shop: xid age 65 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  template1: xid age 65 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
+  template0: xid age 65 / 200000000 (0.0%)  multixact age 0 / 400000000 (0.0%)
   note: LOOK at 150% of the freeze trigger, FIX at 1.6 billion (the default vacuum_failsafe_age) or at 1 billion when that is twice the trigger; the wraparound point is about 2.1 billion.
 
 --- 03 Tables autovacuum is behind on ---
@@ -113,11 +113,11 @@ DETAILS
   no unsafe settings found
 
 --- 18 Cache, WAL, checkpoints and I/O ---
-  shared-buffer hits: 6783373 of 6793932 block requests (99.8%) since its statistics began (date not recorded, server started 2027-01-01); blks_read=10559 blks_hit=6783373
+  shared-buffer hits: 6825078 of 6836103 block requests (99.8%) since its statistics began (date not recorded, server started 2027-01-01); blks_read=11025 blks_hit=6825078
   note: cache hit ratio counts PostgreSQL shared buffers only, not the operating system cache; it is not a score and resets with the statistics.
-  WAL: records=1264138 full-page-images=1939 bytes=97745182 wal_write=11172 wal_sync=91 write_ms=0.0 sync_ms=0.0
-  checkpoints: 0 timed, 2 requested; buffers written by checkpointer: 1212; checkpointer write time 18.0 ms, sync time 268.0 ms; bgwriter cleaned 3406 buffers (maxwritten_clean 31), allocated 12426 buffers
-  pg_stat_io totals: reads=12195 writes=12249 hits=6874798 evictions=9553 fsyncs=347 (cluster-wide, since 2027-01-01 18:18)
+  WAL: records=1264195 full-page-images=1958 bytes=97834798 wal_write=11178 wal_sync=96 write_ms=0.0 sync_ms=0.0
+  checkpoints: 0 timed, 3 requested; buffers written by checkpointer: 1235; checkpointer write time 24.0 ms, sync time 277.0 ms; bgwriter cleaned 3406 buffers (maxwritten_clean 31), allocated 12912 buffers
+  pg_stat_io totals: reads=12683 writes=12272 hits=6916674 evictions=9553 fsyncs=367 (cluster-wide, since 2027-01-01 18:18)
 
 --- 19 Connections ---
   connections in use: 1   max_connections: 30   reserved: 3   usable slots: 27 (3.7%)

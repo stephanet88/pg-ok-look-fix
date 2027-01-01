@@ -525,6 +525,21 @@ def test_duplicate_indexes(server):
         check("rep_a (replica identity, keep), rep_b" in s, "replica identity not marked")
         check("rep_t_n_key (used by a constraint, keep)" in s and "rep_n" in s, "constraint index not marked")
         check("brin" not in s, "indexes with other storage options called identical")
+        setup_db(server, db, [
+            "DROP TABLE rep_t, ex_t, brin_t",
+            # both are needed by a constraint, nothing to drop
+            "CREATE TABLE two(id int CONSTRAINT two_pk PRIMARY KEY, CONSTRAINT two_uq UNIQUE (id))",
+        ])
+        out, sm = clean_run(server, db)
+        expect(sm, "Duplicate idxs", "OK")
+        setup_db(server, db, [
+            "CREATE TABLE par(id int PRIMARY KEY, v int) PARTITION BY RANGE (id)",
+            "CREATE TABLE a_par1 PARTITION OF par FOR VALUES FROM (0) TO (9)",
+            "CREATE INDEX par_v ON par(v)",
+            "CREATE INDEX a_local ON a_par1(v)",
+        ])
+        out, sm = clean_run(server, db)
+        expect(sm, "Duplicate idxs", "LOOK", "a_local, a_par1_v_idx (part of an index on the whole")
         return "identical indexes detected (LOOK); unique vs non-unique not flagged"
     finally:
         drop_db(server, db)
@@ -598,6 +613,11 @@ def test_fk_index(server):
         expect(sm, "FK indexes", "LOOK", "child_parent_id_fkey")
         # the lookup never asks for NULL, so this partial index serves it
         setup_db(server, db, ["CREATE INDEX idx_child_nn ON child(parent_id) WHERE parent_id IS NOT NULL"])
+        out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
+        expect(sm, "FK indexes", "OK")
+        setup_db(server, db, [
+            "DROP INDEX idx_child2_ba",
+            "CREATE INDEX idx_child2_nn ON child2(a, b) WHERE a IS NOT NULL AND b IS NOT NULL"])
         out, sm = clean_run(server, db, variables={"fk_index_min_mb": 1})
         expect(sm, "FK indexes", "OK")
         if server_version_num(server) >= 180000:
@@ -711,12 +731,22 @@ def test_sequences(server, cycle_only=False):
             "ANALYZE",
         ])
         out, sm = clean_run(server, db)
-        msg = expect(sm, "ID limits", "FIX", "s_short", "raise that limit", "1 integer primary key(s) skipped")
-        check("bigint" not in msg, f"told to widen a bigint sequence: {msg}")
+        msg = expect(sm, "ID limits", "FIX", "s_short", "raise it with ALTER SEQUENCE",
+                     "column it fills is bigint too", "1 integer primary key(s) skipped")
+        check("change the column" not in msg, f"told to widen a bigint sequence: {msg}")
         s = section(out, 14)
         check("rnd" not in s, "random bigint ids called nearly full")
         check("public.one_row.id" in s, "one-row table not listed as skipped")
-        return "sequences at 75% and 93% detected (LOOK + FIX)"
+        setup_db(server, db, [
+            "DROP SEQUENCE s_short",
+            "CREATE SEQUENCE s_round AS integer CYCLE",
+            "SELECT setval('s_round', 2040000000)",
+            "CREATE SEQUENCE s_real AS integer",
+            "SELECT setval('s_real', 1700000000)",
+        ])
+        out, sm = clean_run(server, db)
+        expect(sm, "ID limits", "LOOK", "s_real", "plan to change")
+        return "sequences at 75% and 93% detected (LOOK + FIX), a cycling one does not hide a real one"
     finally:
         drop_db(server, db)
 
@@ -1002,7 +1032,7 @@ def test_postgis_stub(server):
         out, sm = clean_run(server, db)
         expect(sm, "Extensions", "LOOK", "PostGIS", "postgis_extensions_upgrade")
         s = section(out, 16)
-        check("PostGIS: postgis 3.4 (packaged 3.5; upgrade with postgis_extensions_upgrade())" in s,
+        check("PostGIS: postgis 3.4 (packaged 3.5; if that is newer, upgrade with postgis_extensions_upgrade())" in s,
               "PostGIS detail line wrong")
         return "PostGIS branch detected with a stub extension (not real PostGIS bins)"
     finally:
@@ -1164,7 +1194,8 @@ def test_settings_dedicated(bin_root):
                    "tested with -v large_db_gb=0 (not a real 4 GB database)")
         finally:
             srv.stop()
-        srv.reconfigure("fsync = off\nneon.tenant_id = 'x'\nreserved_connections = 30\n")
+        srv.reconfigure("fsync = off\nneon.tenant_id = 'x'\nreserved_connections = 28\n"
+                        "rds.rds_superuser_reserved_connections = 2\n")
         srv.start()
         try:
             out, sm = clean_run(srv, "postgres")
@@ -1173,6 +1204,13 @@ def test_settings_dedicated(bin_root):
             expect(sm, "Connections", "OK", "of 17 usable", "minus 33 reserved")
             record(label, "fsync off on Neon, reserved_connections", "PASS",
                    "neon.tenant_id set by hand, not a real Neon server")
+        finally:
+            srv.stop()
+        srv.reconfigure("fsync = off\nneon.tenant_id = 'x'\nautovacuum = off\n")
+        srv.start()
+        try:
+            out, sm = clean_run(srv, "postgres")
+            expect(sm, "Settings", "FIX", "settings are off: autovacuum. Turn")
         finally:
             srv.stop()
     except Exception as e:
@@ -1315,6 +1353,53 @@ def test_tx_age_and_connections_dedicated(bin_root):
         srv.destroy()
 
 
+def crc32c(data):
+    c = 0xFFFFFFFF
+    for x in data:
+        c ^= x
+        for _ in range(8):
+            c = (c >> 1) ^ (0x82F63B78 if c & 1 else 0)
+    return c ^ 0xFFFFFFFF
+
+
+def test_promoted_slot_dedicated(bin_root):
+    """A slot synced from an old primary keeps its mark after a promotion, and holds WAL like any other."""
+    version = "18.7.0"
+    if not (bin_root / f"x{version}" / "bin" / "initdb").exists():
+        record(version, "promoted slot (dedicated)", "SKIP", "binaries not found")
+        return
+    srv = ZonkyServer(version)
+    label = f"promoted-slot@{version}"
+    try:
+        srv.init(extra_conf="wal_level = logical\n")
+        srv.start()
+        with admin_conn(srv) as c:
+            c.execute("SELECT pg_create_logical_replication_slot('left_over', 'pgoutput', false, false, true)")
+        srv.stop("fast")
+        # no failover here: write the mark into the file of the slot, as a promotion leaves it
+        f = srv.work_root / "pg_replslot" / "left_over" / "state"
+        b = bytearray(f.read_bytes())
+        check(int.from_bytes(b[4:8], "little") == crc32c(b[8:]) and b[193:195] == b"\x00\x01",
+              "the slot file looks different from what this test knows")
+        b[193] = 1
+        b[4:8] = crc32c(b[8:]).to_bytes(4, "little")
+        f.write_bytes(b)
+        srv.start()
+        with admin_conn(srv) as c:
+            check(c.execute("SELECT synced FROM pg_replication_slots").fetchone()[0], "mark not read")
+            c.execute("CREATE TABLE noise(a text)")
+            for _ in range(3):
+                c.execute("INSERT INTO noise VALUES ('x')")
+                c.execute("SELECT pg_switch_wal()")
+        out, sm = clean_run(srv, "postgres", variables={"slot_warn_mb": 1, "slot_fix_mb": 2})
+        expect(sm, "Replication slots", "FIX", "left_over", "is not in use")
+        record(label, "slot left over from a promotion is a FIX", "PASS", "mark written by hand")
+    except Exception as e:
+        record(label, "slot left over from a promotion is a FIX", "FAIL", f"{type(e).__name__}: {e}")
+    finally:
+        srv.destroy()
+
+
 def test_tx_failsafe_dedicated(bin_root):
     """1.7 billion transactions, made with pg_resetwal: the one case that is a FIX."""
     version = "16.16.0"
@@ -1394,7 +1479,17 @@ def test_standby_dedicated(bin_root):
         time.sleep(1.5)
         out_p, sm_p = clean_run(primary, "app", variables={"unused_index_mb": 1})
         expect(sm_p, "Unused indexes", "OK")
+        with admin_conn(primary, "app") as c:
+            try:
+                c.execute("CREATE UNIQUE INDEX CONCURRENTLY idx_left ON big((v % 5))")
+                raise Failure("expected unique index build to fail")
+            except psycopg.Error:
+                pass
+            lsn = c.execute("SELECT pg_current_wal_flush_lsn()::text").fetchone()[0]
+        poll(standby, "app", f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn", timeout=20)
         out_s, sm_s = clean_run(standby, "app", variables={"unused_index_mb": 1})
+        expect(sm_s, "Autovacuum", "LOOK", "Not judged on a standby")
+        expect(sm_s, "Invalid indexes", "LOOK", "idx_left", "primary may be building it")
         check("mode: standby" in out_s, "standby mode line missing")
         msg = expect(sm_s, "Unused indexes", "LOOK",
                      "Not judged on a standby", "primary")
@@ -1712,11 +1807,13 @@ def test_planted_names(server):
 
 
 def test_bad_options(server):
-    for bad in ("abc", "-1", ""):
+    for bad in ("abc", "-1", "", "0.5", "99999999999"):
         rc, out, err = run_file(server, variables={"unused_index_mb": bad, "temp_file_mb": 5})
-        check(out.strip() == f"Stopped: an option needs a number, 0 or more. You gave unused_index_mb={bad}",
+        check(out.strip() == "Stopped: an option needs a whole number from 0 to 999999999. "
+              f"You gave unused_index_mb={bad}",
               f"option {bad!r} accepted: {out[:200]!r}")
-    return "text, negative and empty limits stop the run"
+    clean_run(server, variables={"large_db_gb": "0.5", "prepared_tx_minutes": "1.5"})
+    return "text, negative, empty and huge limits stop the run"
 
 
 def run_fixture(server, label, name, fn, *args, skip_returns_none=False):
@@ -1849,6 +1946,7 @@ def main():
         test_settings_dedicated(BIN_ROOT)
     if in_scope("18.7.0"):
         test_archiving_dedicated(BIN_ROOT)
+        test_promoted_slot_dedicated(BIN_ROOT)
     if in_scope("19.0.0"):
         test_tx_age_and_connections_dedicated(BIN_ROOT)
         test_standby_dedicated(BIN_ROOT)

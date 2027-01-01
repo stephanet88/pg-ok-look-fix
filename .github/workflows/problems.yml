@@ -9,6 +9,8 @@ jobs:
         version: ["12.22.0", "13.23.0", "14.25.0", "15.20.0", "16.16.0", "17.12.0", "18.7.0", "19.0.0"]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}  # the newest pgserver has made files for
       - name: get the PostgreSQL ${{ matrix.version }} server
         run: |
           v=${{ matrix.version }}; n=embedded-postgres-binaries-linux-amd64

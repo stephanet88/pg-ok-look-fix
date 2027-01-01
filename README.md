@@ -1,6 +1,6 @@
 # pg-ok-look-fix
 
-One SQL file that tells you in plain words how a PostgreSQL database is doing. You run it, it reads 21 things, and each one gets OK, LOOK or FIX with one sentence you can understand without being a database person.
+One SQL file that tells you in plain words how a PostgreSQL database is doing. You run it, it reads 21 things, and each one gets OK, LOOK or FIX with a short explanation you can understand without being a database person.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/stephanet88/pg-ok-look-fix/main/pg_ok_look_fix.sql
@@ -19,7 +19,7 @@ The whole example is in [example_output.txt](example_output.txt). The details an
 ## Is it safe?
 
 - It only reads. Everything runs inside `BEGIN TRANSACTION READ ONLY`, and each query stops after 10 seconds.
-- It never reads rows from your tables, and it doesn't print passwords, client addresses or the text of your queries (unless you ask for that text with `-v show_queries=1`). You can send the result to somebody without sending customer data. It does show names of tables, columns, indexes, sequences, roles and databases, and the highest id of a table that is running out of numbers.
+- It never reads rows from your tables, and it doesn't print passwords, client addresses or the text of your queries (unless you ask for that text with `-v show_queries=1`). You can send the result to somebody without sending customer data. It does show names of tables, columns, indexes, constraints, sequences, replication slots, extensions, roles and databases, and the highest id of a table that is running out of numbers.
 - No extension and no superuser. A normal user works. With `GRANT pg_monitor TO you` it sees more, and it tells you what it couldn't see. If a query takes too long or a table is locked, that line says "Not checked".
 - Read the file first. It's one file, with a reason and a link to the PostgreSQL documentation next to every limit.
 
@@ -40,7 +40,7 @@ I haven't run it on a managed service yet. On Neon it knows that `fsync` is off 
 - If your backup works. Only a restore proves that.
 - Anything about a replica from the primary. An index that looks unused here may be busy there.
 - Which update is the newest after 23 December 2026, until I refresh the list in the file.
-- Which indexes are unused, if you run it on a standby. It says so and skips that one. I tried it on a standby of PostgreSQL 19, not on the older ones.
+- Which indexes are unused, which tables wait for a cleanup, and whether an unfinished index is still being built, if you run it on a standby. It says so and sends you to the primary. I tried it on a standby of PostgreSQL 19, not on the older ones.
 
 If a line is wrong on your database, open an issue with that line. That helps a lot.
 

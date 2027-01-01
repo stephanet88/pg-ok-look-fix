@@ -143,10 +143,11 @@ SELECT string_agg(format('%s=%s', name, val), ', ') AS bad_options FROM (VALUES
   ('autovac_dead_min', :'autovac_dead_min'),
   ('temp_file_mb', :'temp_file_mb'),
   ('large_db_gb', :'large_db_gb')
-) o(name, val) WHERE val !~ '^[0-9]+([.][0-9]+)?$'
+) o(name, val) WHERE val !~ CASE WHEN name IN ('prepared_tx_minutes', 'prepared_tx_fix_minutes', 'large_db_gb')
+                              THEN '^[0-9]{1,9}([.][0-9]+)?$' ELSE '^[0-9]{1,9}$' END
 \gset
 \if :{?bad_options}
-\echo 'Stopped: an option needs a number, 0 or more. You gave' :bad_options
+\echo 'Stopped: an option needs a whole number from 0 to 999999999. You gave' :bad_options
 \quit
 \endif
 
@@ -263,20 +264,23 @@ WITH d AS (
          GREATEST(xid_age / NULLIF(xid_max, 0), mx_age / NULLIF(mx_max, 0)) AS ratio,
          (xid_age >= 1600000000 OR mx_age >= 1600000000
           OR (xid_age >= 1000000000 AND xid_age >= 2 * xid_max)
-          OR (mx_age >= 1000000000 AND mx_age >= 2 * mx_max)) AS failsafe
+          OR (mx_age >= 1000000000 AND mx_age >= 2 * mx_max)) AS failsafe,
+         -- past 1 billion the larger age is the danger, whatever its trigger is
+         CASE WHEN greatest(xid_age, mx_age) >= 1000000000 THEN xid_age >= mx_age
+              ELSE coalesce(xid_age / NULLIF(xid_max, 0), 0) >= coalesce(mx_age / NULLIF(mx_max, 0), 0) END AS by_xid
   FROM d
 ), w AS (
   SELECT r.*,
          CASE WHEN failsafe THEN 'FIX'
               WHEN ratio >= 1.5 THEN 'LOOK'
               ELSE 'OK' END AS st,
-         CASE WHEN coalesce(xid_age / NULLIF(xid_max, 0), 0) >= coalesce(mx_age / NULLIF(mx_max, 0), 0)
+         CASE WHEN by_xid
               THEN 'transaction' ELSE 'multixact' END AS metric,
-         CASE WHEN coalesce(xid_age / NULLIF(xid_max, 0), 0) >= coalesce(mx_age / NULLIF(mx_max, 0), 0)
+         CASE WHEN by_xid
               THEN xid_pct ELSE mx_pct END AS pct,
-         CASE WHEN coalesce(xid_age / NULLIF(xid_max, 0), 0) >= coalesce(mx_age / NULLIF(mx_max, 0), 0)
+         CASE WHEN by_xid
               THEN xid_age ELSE mx_age END AS age,
-         CASE WHEN coalesce(xid_age / NULLIF(xid_max, 0), 0) >= coalesce(mx_age / NULLIF(mx_max, 0), 0)
+         CASE WHEN by_xid
               THEN xid_max ELSE mx_max END AS maxval
   FROM r
   ORDER BY CASE WHEN failsafe THEN 2 WHEN ratio >= 1.5 THEN 1 ELSE 0 END DESC,
@@ -289,7 +293,7 @@ SELECT format('[%-4s] %-18s %s', w.st, 'Transaction IDs',
                           w.datname, w.metric, w.age, w.maxval)
     WHEN 'LOOK' THEN format('Old %s IDs in database %s are at %s%% of the freeze trigger (%s of %s); autovacuum starts a forced vacuum at 100%%, so it is late or blocked. Look for long or prepared transactions and old replication slots.',
                             w.metric, w.datname, w.pct, w.age, w.maxval)
-    ELSE format('Old %s IDs in database %s are at %s%% of the freeze trigger (%s of %s); end long or prepared transactions and drop dead replication slots, then run a plain VACUUM on that database before the server refuses writes at about 2.1 billion.',
+    ELSE format('Old %s IDs in database %s are at %s%% of the freeze trigger (%s of %s); end long or prepared transactions and drop dead replication slots, then run a plain VACUUM on that database (autovacuum has to do it where you cannot connect, such as template0) before the server refuses writes at about 2.1 billion.',
                 w.metric, w.datname, w.pct, w.age, w.maxval)
   END)
 FROM w;
@@ -324,8 +328,9 @@ WITH t AS (
     AND n.nspname NOT LIKE 'pg_temp%'
 ), agg AS (SELECT count(*) AS n FROM t), top AS (SELECT * FROM t ORDER BY n_dead_tup DESC LIMIT 1)
 SELECT format('[%-4s] %-18s %s',
-  CASE WHEN agg.n > 0 THEN 'LOOK' ELSE 'OK' END, 'Autovacuum',
-  CASE WHEN agg.n = 0 THEN 'No table has a large backlog of dead rows waiting for autovacuum.'
+  CASE WHEN agg.n > 0 OR pg_is_in_recovery() THEN 'LOOK' ELSE 'OK' END, 'Autovacuum',
+  CASE WHEN pg_is_in_recovery() THEN 'Not judged on a standby (in recovery): dead rows are only counted on the primary. Run this check there.'
+       WHEN agg.n = 0 THEN 'No table has a large backlog of dead rows waiting for autovacuum.'
        ELSE format('Table %s.%s has about %s dead rows (%s%% of the table) and autovacuum has %s%s; %scheck whether autovacuum is enabled and keeping up.',
                    top.nspname, top.relname, top.n_dead_tup, top.dead_pct,
                    CASE WHEN top.last_autovacuum IS NULL THEN 'never cleaned this table' ELSE 'not cleaned them up' END,
@@ -438,14 +443,15 @@ FROM agg LEFT JOIN old ON true;
 -- on a small disk; 5 GB can threaten one. Both are judgement calls for a
 -- small server. A connected slot at 5 GB is LOOK: its consumer is not keeping
 -- up. A slot that already lost its WAL (wal_status = lost) keeps nothing. Slots
--- synced from a primary to a standby (17+) are inactive there on purpose.
+-- synced from a primary to a standby (17+) are inactive there on purpose; after
+-- a promotion the mark stays, and such a slot holds WAL like any other.
 -- https://www.postgresql.org/docs/current/warm-standby.html#STREAMING-REPLICATION-SLOTS
 -- https://www.postgresql.org/docs/current/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS
 -- ----------------------------------------------------------------------------
 WITH s AS (
   SELECT slot_name, slot_type, database, active, restart_lsn,
          CASE WHEN restart_lsn IS NOT NULL AND to_jsonb(r)->>'wal_status' IS DISTINCT FROM 'lost'
-                   AND to_jsonb(r)->>'synced' IS DISTINCT FROM 'true'
+                   AND NOT (pg_is_in_recovery() AND to_jsonb(r)->>'synced' IS NOT DISTINCT FROM 'true')
               THEN pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery()
                                         THEN pg_last_wal_replay_lsn()
                                         ELSE pg_current_wal_lsn() END, restart_lsn) END AS retained_bytes
@@ -586,9 +592,11 @@ WITH bad AS (
                     WHERE p.relid = i.indrelid AND p.datname = current_database())
 ), agg AS (SELECT count(*) AS n FROM bad), one AS (SELECT * FROM bad ORDER BY nspname, index_name LIMIT 1)
 SELECT format('[%-4s] %-18s %s',
-  CASE WHEN agg.n > 0 THEN 'FIX' ELSE 'OK' END, 'Invalid indexes',
+  CASE WHEN agg.n > 0 THEN CASE WHEN pg_is_in_recovery() THEN 'LOOK' ELSE 'FIX' END ELSE 'OK' END, 'Invalid indexes',
   CASE WHEN agg.n = 0 THEN 'No invalid or unfinished indexes were found.'
-       ELSE format('Index %s on table %s.%s is marked invalid or not ready%s; queries do not use it and it may still slow down writes. Drop it (DROP INDEX CONCURRENTLY), or rebuild it (REINDEX INDEX CONCURRENTLY) unless its name ends in _ccnew or _ccold.',
+       WHEN pg_is_in_recovery() THEN format('Index %s on table %s.%s is marked invalid or not ready; the primary may be building it right now, which a standby cannot see. Run this check on the primary.',
+                   one.index_name, one.nspname, one.table_name)
+       ELSE format('Index %s on table %s.%s is marked invalid or not ready%s; queries do not use it and it may still slow down writes. Drop it (DROP INDEX CONCURRENTLY), or rebuild it (REINDEX INDEX CONCURRENTLY) unless its name ends in _ccnew or _ccold, with or without a number.',
                    one.index_name, one.nspname, one.table_name,
                    CASE WHEN agg.n > 1 THEN format(' (and %s more)', agg.n - 1) ELSE '' END)
          || CASE WHEN NOT :'can_see_all'::boolean
@@ -619,7 +627,10 @@ WITH idx AS (
   SELECT i.indrelid, n.nspname, t.relname AS table_name, am.amname,
          ci.relname || CASE WHEN i.indisreplident THEN ' (replica identity, keep)'
                             WHEN EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid)
-                            THEN ' (used by a constraint, keep)' ELSE '' END AS index_name,
+                            THEN ' (used by a constraint, keep)'
+                            WHEN EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = i.indexrelid)
+                            THEN ' (part of an index on the whole partitioned table, keep)'
+                            ELSE '' END AS index_name,
          i.indkey::text AS k, i.indclass::text AS oc, i.indcollation::text AS co,
          concat_ws('|', i.indoption::text, ci.reloptions::text,
                    (SELECT string_agg(a.attnum || a.attoptions::text, ';' ORDER BY a.attnum)
@@ -647,10 +658,11 @@ WITH idx AS (
   GROUP BY indrelid, nspname, table_name, amname, k, oc, co, opt, expr, pred,
            indisunique, indisexclusion, indimmediate, nnd
   HAVING count(*) > 1
+     AND bool_or(index_name NOT LIKE '%, keep)')  -- nothing to drop when all are needed
 ), agg AS (SELECT count(*) AS n FROM g), one AS (SELECT * FROM g ORDER BY nspname, table_name LIMIT 1)
 SELECT format('[%-4s] %-18s %s',
   CASE WHEN agg.n > 0 THEN 'LOOK' ELSE 'OK' END, 'Duplicate idxs',
-  CASE WHEN agg.n = 0 THEN 'No two indexes on the same table have the same definition.'
+  CASE WHEN agg.n = 0 THEN 'No identical index was found that could be dropped.'
        ELSE format('Table %s.%s has %s identical indexes: %s%s; each write updates all of them, so one is enough. Drop the others, but never one marked "keep".',
                    one.nspname, one.table_name, one.n, one.names,
                    CASE WHEN agg.n > 1 THEN format(' (and %s more table(s))', agg.n - 1) ELSE '' END)
@@ -679,7 +691,7 @@ WITH st AS (
   SELECT pg_is_in_recovery() AS rec
 ), d AS (
   -- from PostgreSQL 15 on the counters survive a restart and stats_reset stays
-  -- empty until somebody resets them; they are then at least as old as the server start
+  -- empty until somebody resets them; a database or index made later than the server start is younger than that
   SELECT stats_reset AS since, pg_postmaster_start_time() AS up,
          round((extract(epoch FROM now() - coalesce(stats_reset, pg_postmaster_start_time())) / 86400.0)::numeric, 1) AS age_days
   FROM pg_stat_database WHERE datname = current_database()
@@ -703,7 +715,7 @@ SELECT format('[%-4s] %-18s %s',
          format('No index of %s MB or more has gone unused since statistics began (%s).',
                 :'unused_index_mb', coalesce(to_char(d.since, 'YYYY-MM-DD'), 'date not recorded, server started ' || to_char(d.up, 'YYYY-MM-DD')))
        ELSE
-         format('Index %s on table %s.%s (%s MB) has had no scans recorded since statistics began (%s)%s; confirm it is still needed (queries served by a replica are not counted here).%s',
+         format('Index %s on table %s.%s (%s MB) has had no scans recorded since statistics began (%s)%s; confirm it is still needed (queries served by a replica are not counted here, and a new index or database has only been counted since it was made).%s',
                 one.indexrelname, one.schemaname, one.relname, round(one.bytes / 1048576.0),
                 coalesce(to_char(d.since, 'YYYY-MM-DD'), 'date not recorded, server started ' || to_char(d.up, 'YYYY-MM-DD')),
                 CASE WHEN agg.n > 1 THEN format(' (and %s more index(es))', agg.n - 1) ELSE '' END,
@@ -760,7 +772,11 @@ WITH fk AS (
         -- WHERE col IS NOT NULL is fine: the foreign key lookup never asks for NULL
         AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) IN
              (SELECT format('(%I IS NOT NULL)', a.attname) FROM pg_attribute a
-              WHERE a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)))
+              WHERE a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)
+              UNION ALL
+              SELECT '(' || string_agg(format('(%I IS NOT NULL)', a.attname), ' AND ' ORDER BY u.ord) || ')'
+              FROM unnest(con.conkey) WITH ORDINALITY u(attnum, ord)
+              JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum))
         AND (
           (am.amname = 'btree' AND
            (SELECT array_agg(x::int ORDER BY x::int)
@@ -909,7 +925,7 @@ WITH seq AS (
   FROM cand c
 ), w AS (
   SELECT * FROM rated
-  ORDER BY CASE st WHEN 'FIX' THEN 2 WHEN 'LOOK' THEN 1 ELSE 0 END DESC, pct DESC
+  ORDER BY CASE st WHEN 'FIX' THEN 2 WHEN 'LOOK' THEN 1 ELSE 0 END DESC, cycles, pct DESC
   LIMIT 1
 )
 SELECT format('[%-4s] %-18s %s',
@@ -923,7 +939,7 @@ SELECT format('[%-4s] %-18s %s',
          format('%s %s is a cycling sequence at %s%% of its range; it wraps around and keeps working, so no change is needed unless repeated values are a problem.',
                 (SELECT kind FROM w), (SELECT name FROM w), round((SELECT pct FROM w) * 100, 1))
        WHEN (SELECT wide FROM w) THEN
-         format('%s %s is at %s%% of the limit it was given; raise that limit with ALTER SEQUENCE before it stops giving numbers.',
+         format('%s %s is at %s%% of the limit it was given; raise it with ALTER SEQUENCE before it stops giving numbers, but first check that the column it fills is bigint too, or inserts fail anyway.',
                 (SELECT kind FROM w), (SELECT name FROM w), round((SELECT pct FROM w) * 100, 1))
        WHEN (SELECT st FROM w) = 'LOOK' THEN
          format('%s %s is at %s%% of its range; plan to change the column (and columns that reference it) and its sequence to bigint before it reaches the end.',
@@ -1057,7 +1073,7 @@ SELECT format('[%-4s] %-18s %s',
          format('Extension %s is installed but its installation files are no longer available on this server%s; check before a dump, restore or upgrade.',
                 one.extname, CASE WHEN agg.n > 1 THEN format(' (and %s more)', agg.n - 1) ELSE '' END)
        WHEN one.is_postgis THEN
-         format('PostGIS extension %s is at version %s but this server ships %s%s; upgrade PostGIS with SELECT postgis_extensions_upgrade() and follow its notes before ALTER EXTENSION UPDATE.',
+         format('PostGIS extension %s is at version %s but this server ships %s%s; if yours is the older one, upgrade PostGIS with SELECT postgis_extensions_upgrade() and follow its notes before ALTER EXTENSION UPDATE.',
                 one.extname, one.extversion, one.default_version,
                 CASE WHEN agg.n > 1 THEN format(' (and %s more)', agg.n - 1) ELSE '' END)
        ELSE
@@ -1108,8 +1124,8 @@ WITH s AS (
           OR s.autovac = 'off' OR s.track = 'off') AS unsafe,
          (s.sbuf = 16384 AND d.dbsize >= :'large_db_gb'::numeric * 1073741824) AS small_cache,
          concat_ws(', ',
-           CASE WHEN s.fsync = 'off' THEN 'fsync' END,
-           CASE WHEN s.fpw = 'off' THEN 'full_page_writes' END,
+           CASE WHEN s.fsync = 'off' AND current_setting('neon.tenant_id', true) IS NULL THEN 'fsync' END,
+           CASE WHEN s.fpw = 'off' AND current_setting('neon.tenant_id', true) IS NULL THEN 'full_page_writes' END,
            CASE WHEN s.autovac = 'off' THEN 'autovacuum' END,
            CASE WHEN s.track = 'off' THEN 'track_counts' END) AS bad
   FROM s CROSS JOIN d
@@ -1184,7 +1200,9 @@ FROM x;
 WITH cfg AS (
   SELECT current_setting('max_connections')::int AS maxc,
          current_setting('superuser_reserved_connections')::int
-           + coalesce(current_setting('reserved_connections', true)::int, 0) AS reserved
+           + coalesce(current_setting('reserved_connections', true)::int, 0)
+           -- RDS and Aurora up to 15 have their own name for it
+           + coalesce(nullif(current_setting('rds.rds_superuser_reserved_connections', true), '')::int, 0) AS reserved
 ), n AS (
   SELECT CASE WHEN :'can_see_all'::boolean
               THEN (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend')
@@ -1379,7 +1397,7 @@ SELECT CASE WHEN NOT :'can_see_all'::boolean THEN
          format('  could not see other sessions: role %s is not a member of pg_monitor or pg_read_all_stats, so their state and transaction start time are hidden.', current_user)
        ELSE coalesce((SELECT string_agg(format('  pid %s  user %s  db %s  state %s  open %s min  query: %s',
                                                pid, usename, datname, state, age_min,
-                                               CASE WHEN :'qon'::boolean THEN left(query, 120)
+                                               CASE WHEN :'qon'::boolean THEN left(regexp_replace(query, '[[:space:]]+', ' ', 'g'), 120)
                                                     ELSE '(not shown; pass -v show_queries=1)' END),
                                         E'\n' ORDER BY age_min DESC)
                       FROM (SELECT * FROM a ORDER BY age_min DESC LIMIT 20) z), '  none found')
@@ -1404,7 +1422,7 @@ SELECT '  note: a prepared transaction survives a disconnect and holds its locks
 WITH s AS (
   SELECT r.*,
          CASE WHEN restart_lsn IS NOT NULL AND to_jsonb(r)->>'wal_status' IS DISTINCT FROM 'lost'
-                   AND to_jsonb(r)->>'synced' IS DISTINCT FROM 'true'
+                   AND NOT (pg_is_in_recovery() AND to_jsonb(r)->>'synced' IS NOT DISTINCT FROM 'true')
               THEN pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery()
                                         THEN pg_last_wal_replay_lsn()
                                         ELSE pg_current_wal_lsn() END, restart_lsn) END AS retained_bytes
@@ -1413,7 +1431,7 @@ WITH s AS (
 SELECT coalesce(string_agg(format('  %s: type %s, database %s, active %s, retained WAL %s%s',
                                   slot_name, slot_type, coalesce(database, '-'), active,
                                   CASE WHEN to_jsonb(x)->>'wal_status' = 'lost' THEN 'none (slot is lost, its consumer must be rebuilt)'
-                                       WHEN to_jsonb(x)->>'synced' = 'true' THEN 'not counted (synced from the primary)'
+                                       WHEN pg_is_in_recovery() AND to_jsonb(x)->>'synced' = 'true' THEN 'not counted (synced from the primary)'
                                        WHEN restart_lsn IS NULL THEN 'none reserved yet'
                                        ELSE round(retained_bytes / 1048576.0, 1) || ' MB' END,
                                   CASE WHEN NOT active AND restart_lsn IS NOT NULL
@@ -1487,7 +1505,10 @@ WITH idx AS (
   SELECT i.indrelid, n.nspname, t.relname AS table_name, am.amname,
          ci.relname || CASE WHEN i.indisreplident THEN ' (replica identity, keep)'
                             WHEN EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid)
-                            THEN ' (used by a constraint, keep)' ELSE '' END AS index_name,
+                            THEN ' (used by a constraint, keep)'
+                            WHEN EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = i.indexrelid)
+                            THEN ' (part of an index on the whole partitioned table, keep)'
+                            ELSE '' END AS index_name,
          i.indkey::text AS k, i.indclass::text AS oc, i.indcollation::text AS co,
          concat_ws('|', i.indoption::text, ci.reloptions::text,
                    (SELECT string_agg(a.attnum || a.attoptions::text, ';' ORDER BY a.attnum)
@@ -1514,6 +1535,7 @@ WITH idx AS (
   GROUP BY indrelid, nspname, table_name, amname, k, oc, co, opt, expr, pred,
            indisunique, indisexclusion, indimmediate, nnd
   HAVING count(*) > 1
+     AND bool_or(index_name NOT LIKE '%, keep)')  -- nothing to drop when all are needed
 )
 SELECT coalesce(string_agg(format('  %s.%s: %s identical indexes -> %s', nspname, table_name, n, names),
                            E'\n' ORDER BY sortkey), '  none found')
@@ -1592,7 +1614,11 @@ WITH fk AS (
         -- WHERE col IS NOT NULL is fine: the foreign key lookup never asks for NULL
         AND (i.indpred IS NULL OR pg_get_expr(i.indpred, i.indrelid) IN
              (SELECT format('(%I IS NOT NULL)', a.attname) FROM pg_attribute a
-              WHERE a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)))
+              WHERE a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)
+              UNION ALL
+              SELECT '(' || string_agg(format('(%I IS NOT NULL)', a.attname), ' AND ' ORDER BY u.ord) || ')'
+              FROM unnest(con.conkey) WITH ORDINALITY u(attnum, ord)
+              JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum))
         AND (
           (am.amname = 'btree' AND
            (SELECT array_agg(x::int ORDER BY x::int)
@@ -1805,7 +1831,7 @@ SELECT '  note: a mismatch appears after an operating system or collation librar
 SELECT CASE WHEN count(*) = 0 THEN '  PostGIS: not installed in this database.'
             ELSE '  PostGIS: ' || string_agg(format('%s %s%s', e.extname, e.extversion,
                      CASE WHEN a.default_version IS NOT NULL AND e.extversion <> a.default_version
-                          THEN format(' (packaged %s; upgrade with postgis_extensions_upgrade())', a.default_version)
+                          THEN format(' (packaged %s; if that is newer, upgrade with postgis_extensions_upgrade())', a.default_version)
                           WHEN a.default_version IS NULL THEN ' (packaging files missing)'
                           ELSE ' (current)' END), ', ' ORDER BY e.extname) END
 FROM pg_extension e
@@ -1918,7 +1944,9 @@ SELECT '  pg_stat_io: not available before PostgreSQL 16'::text;
 WITH cfg AS (
   SELECT current_setting('max_connections')::int AS maxc,
          current_setting('superuser_reserved_connections')::int
-           + coalesce(current_setting('reserved_connections', true)::int, 0) AS reserved
+           + coalesce(current_setting('reserved_connections', true)::int, 0)
+           -- RDS and Aurora up to 15 have their own name for it
+           + coalesce(nullif(current_setting('rds.rds_superuser_reserved_connections', true), '')::int, 0) AS reserved
 ), n AS (
   SELECT CASE WHEN :'can_see_all'::boolean
               THEN (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend')
