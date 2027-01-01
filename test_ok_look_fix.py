@@ -767,7 +767,9 @@ def test_replication_slot(server):
             check("slot is lost" in section(out, 6), "lost slot detail missing")
             note += ", lost slot holds nothing"
         tool = tool16("pg_receivewal")
-        if tool and server_version_num(server) // 10000 == 16:
+        if not tool:
+            note += ", stuck slot not tried (no pg_receivewal)"
+        elif server_version_num(server) // 10000 == 16:
             with admin_conn(server) as c:
                 c.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
                 c.execute("SELECT pg_create_physical_replication_slot(%s, true)", (slot,))

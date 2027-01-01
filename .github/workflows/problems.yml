@@ -15,5 +15,5 @@ jobs:
           curl -fsSL -o pg.jar "https://repo1.maven.org/maven2/io/zonky/test/postgres/$n/$v/$n-$v.jar"
           unzip -q pg.jar -d jar && mkdir -p "/tmp/pg-binaries/x$v"
           tar -xJf jar/*.txz -C "/tmp/pg-binaries/x$v"
-      - run: pip install "psycopg[binary]"
+      - run: pip install "psycopg[binary]" pgserver  # pgserver brings pg_resetwal and pg_receivewal 16
       - run: python test_ok_look_fix.py ${{ matrix.version }}
